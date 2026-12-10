@@ -1225,6 +1225,65 @@ test('预置开场：完整初值、增量、纯文本、相同指令及已保�
     await choose(h, 2, 30, 80);
 });
 
+test('普通回复候选：新增从前楼起算，回切恢复已存值，编辑及重开不重算', async () => {
+    const add = n => '<UpdateVariable>_.add("状态.金币",' + n + ');</UpdateVariable>';
+    const start = async saved => {
+        const h = await nativeRuntime(require('./synthetic-card')(), ({ context, api, tables }) => {
+            Object.assign(context.event_types, { MESSAGE_RECEIVED: 'received', MESSAGE_SWIPED: 'swiped', MESSAGE_EDITED: 'edited' });
+            api.getTableHistoryContext = () => ({ version: 1, isolationKey: 'test' });
+            if (saved) { context.chat = clone(saved.chat); Object.assign(tables, clone(saved.tables)); }
+        }, core.convert);
+        observeHostWrites(h); await h.advance(7000);
+        return h;
+    };
+    let h = await start();
+    const gold = () => core.statDataFromTables(JSON.parse(h.context.characters[0].extensions.mvu2shujuku.layout), h.tables).stat_data.状态.金币;
+    h.context.chat.push({ is_user: true, mes: '继续' }, { is_user: false, mes: add(3), swipe_id: 0, swipes: [add(3)] });
+    await h.context.eventSource.emit('received', 2); await h.advance(5000);
+    assert.equal(gold(), 13);
+    assert.equal(await settleGold(h, 17), true);
+    const choose = async (slot, expected) => {
+        const m = h.context.chat[2]; Object.assign(m, { swipe_id: slot, mes: m.swipes[slot] });
+        await h.context.eventSource.emit('swiped', 2); await h.advance(6500);
+        assert.equal(gold(), expected);
+    };
+    h.context.chat[2].swipes.push(add(5), '纯文本', add(5));
+    await choose(1, 15); await choose(2, 10); await choose(0, 17); await choose(3, 15);
+    const before = clone(h.context.chat[2].mvu2shujuku_reply_swipes);
+    const importTable = h.api.importTableAsJson;
+    h.api.importTableAsJson = async () => false;
+    await choose(0, 15);
+    assert.deepEqual(clone(h.context.chat[2].mvu2shujuku_reply_swipes), before);
+    h.api.importTableAsJson = importTable;
+    await choose(0, 17);
+    const edited = h.context.chat[2]; edited.mes = edited.swipes[0] = add(100);
+    await h.context.eventSource.emit('edited', 2); await h.advance(5000); assert.equal(gold(), 17);
+    await choose(1, 15); await choose(0, 17);
+    h = await start({ chat: h.context.chat, tables: h.tables });
+    await choose(3, 15); await choose(0, 17);
+});
+
+test('普通回复候选：数据库预先登记的新候选在收到正文后结算一次，回看已登记候选只恢复表格', async () => {
+    const h = await nativeRuntime(require('./synthetic-card')(), ({ context, api }) => {
+        Object.assign(context.event_types, { MESSAGE_RECEIVED: 'received', MESSAGE_SWIPED: 'swiped' });
+        api.getTableHistoryContext = () => ({ version: 1, isolationKey: 'test' });
+    }, core.convert);
+    observeHostWrites(h); await h.advance(7000);
+    const gold = () => core.statDataFromTables(JSON.parse(h.context.characters[0].extensions.mvu2shujuku.layout), h.tables).stat_data.状态.金币;
+    const swipes = [3, 5].map(n => '<UpdateVariable>_.add("状态.金币",' + n + ');</UpdateVariable>');
+    const returnedTables = clone(h.tables);
+    const archive = { version: 2, activeBody: swipes[1], entries: swipes.map(body => ({ body, frames: {} })) };
+    const row = { is_user: false, mes: swipes[1], swipe_id: 1, swipes, TavernDB_ACU_NativeSwipeState: { test: archive } };
+    h.context.chat.push({ is_user: true, mes: '继续' }, row);
+    await h.context.eventSource.emit('swiped', 2); await h.advance(5000); assert.equal(gold(), 10);
+    await h.context.eventSource.emit('received', 2, 'swipe'); await h.advance(5000); assert.equal(gold(), 15);
+    await h.context.eventSource.emit('received', 2, 'swipe'); await h.advance(5000); assert.equal(gold(), 15);
+    Object.assign(row, { swipe_id: 0, mes: swipes[0] }); archive.activeBody = row.mes;
+    Object.assign(h.tables, returnedTables);
+    await h.context.eventSource.emit('swiped', 2); await h.advance(5000); assert.equal(gold(), 10);
+    assert.equal(row.mvu2shujuku_reply_swipes, undefined);
+});
+
 test("旧布局：写入楼层：真实运行时新楼一次快照、随后差量，无变化不建帧", async () => {
     const h = await nativeRuntime(), calls = observeHostWrites(h);
     const opening = JSON.stringify(h.context.chat[0]);

@@ -31,6 +31,16 @@ test('状态栏就绪恢复：重复未就绪读取合并为同一任务', async
     release(); assert.strictEqual(await a, true);
     assert.strictEqual(h.calls.filter(x => x[0] === 'reload').length, 1);
 });
+
+test('状态栏就绪恢复：同一消息的新提交能刷新，重复通知不重复刷新', async () => {
+    const h = harness();
+    assert.equal(await h.recovery.request(h.frame, 'B'), true);
+    assert.equal(await h.recovery.request(h.frame, 'B'), false);
+    assert.equal(await h.recovery.request(h.frame, 'C'), true);
+    h.frame.document = { readyState: 'interactive' };
+    assert.equal(await h.recovery.request(h.frame, 'C'), true, '新文档曾实际读过过期状态');
+    assert.equal(h.calls.filter(c => c[0] === 'reload').length, 3);
+});
 test('状态栏就绪恢复：聊天、消息对象、楼层、swipe、正文或document变化均取消旧任务', async () => {
     for (const change of ['session', 'message', 'index', 'swipe', 'text', 'document', 'detached']) {
         let release;

@@ -4582,7 +4582,7 @@ test('桥的读写都处理 scalarValueCol（修仙秘闻读回 {键:标量}、�
     assert.ok(index.includes("if (readPersistedTableData()) return;"), '仍有可回放数据时不得误重建');
     assert.ok(index.includes('const stableDeadline = Date.now() + 1200;'), '开局整表提交后应经过稳定期校验，不得只验证瞬时运行时');
     assert.ok(index.includes('persistedReadCache = null;'), '开局落定校验应强制重建当前 V2 持久化快照');
-    assert.ok(index.includes('!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoGreetingSwitch || n > 0) && bulkInit !== true'), '宿主整表提交后不重复保存；单独修改消息隐藏数据或开场归属须等待保存成功');
+    assert.ok(index.includes('!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoSwipeChange || n > 0) && bulkInit !== true'), '宿主整表提交后不重复保存；单独修改消息隐藏数据或开场归属须等待保存成功');
 });
 
 test("旧布局：规则裸 object/array 类型生成 JSON 列，更新对象不会读回为字符串", () => {

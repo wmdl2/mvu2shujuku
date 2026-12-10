@@ -182,13 +182,18 @@ test('聊天迁移：只为导入MVU表增加覆盖基线，不伪造填表事�
     assert.throws(() => tools.coverImportedTables(newerFormat, 19, tables, ['MVU'], 'slot'), /格式/);
 });
 test('聊天迁移：只搬运宿主生成的数据载体，恢复正文、时间和辅助变量', () => {
-    const selected = tools.selected(source());
+    const original = source();
+    original.messages[1].mvu2shujuku_reply_swipes = { old: { slots: { other: { stat: { 生命: 12 } } } } };
+    const selected = tools.selected(original);
     const seed = tools.seed(selected, { character: '新名字', token: 'new' });
+    assert.strictEqual(seed.messages[1].mvu2shujuku_reply_swipes, undefined);
     const carrier = { untouched: { opaque: [1, false, null, '不解析数据库私有内容'] } };
     seed.messages[0].TavernDB_ACU_IsolatedData = { checkpoint: '宿主生成的前置基线' };
     seed.messages[1].TavernDB_ACU_IsolatedData = carrier;
     seed.messages[1].variables[0] = { stat_data: { $脚本: '隐藏' }, schema: { type: 'object' }, initialized_lorebooks: { 新书: [] } };
     const final = tools.finish(selected, seed, 1, 'new');
+    assert.strictEqual(final.messages[1].mvu2shujuku_reply_swipes, undefined);
+    assert.equal(original.messages[1].mvu2shujuku_reply_swipes.old.slots.other.stat.生命, 12);
     assert.strictEqual(final.messages[1].mes, selected.messages[1].mes);
     assert.strictEqual(final.messages[1].send_date, '原日期');
     assert.strictEqual(final.messages[1].variables[0].custom, '作者辅助数据');

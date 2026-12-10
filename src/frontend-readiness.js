@@ -7,19 +7,19 @@ function createFrontendReadiness(options) {
     const records = new WeakMap();
     const sameTarget = (a, b) => !!a && !!b && a.index === b.index && a.message === b.message
         && a.swipe === b.swipe && a.text === b.text;
-    function request(frame) {
+    function request(frame, revision) {
         const target = options.target(frame);
         if (!target) return Promise.resolve(false);
         const session = options.capture();
         const old = records.get(frame);
-        if (old && options.sameSession(old.session, session) && sameTarget(old.target, target)) {
-            if (old.done) return Promise.resolve(false);
+        if (old && old.revision === revision && options.sameSession(old.session, session) && sameTarget(old.target, target)) {
+            if (old.done && (revision === undefined || old.document === frame.document)) return Promise.resolve(false);
             if (old.document === frame.document) {
                 if (old.pending) return old.pending;
                 if (old.finished) return Promise.resolve(false);
             }
         }
-        const record = { session, target, document: frame.document, done: false, pending: null };
+        const record = { session, target, document: frame.document, revision, done: false, pending: null };
         records.set(frame, record);
         const valid = () => records.get(frame) === record && options.current(session)
             && frame.document === record.document && sameTarget(options.target(frame), target);

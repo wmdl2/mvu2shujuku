@@ -59,7 +59,7 @@ function createChatTransfer() {
     function cleanObject(value, stripMvu = false) {
         const result = {};
         for (const [key, item] of Object.entries(object(value) ? value : {})) {
-            if (databaseKey(key) || key === 'mvu2shujuku_chat_transfer' || key === 'mvu2shujuku_openings' || stripMvu && mvuKeys.includes(key)) continue;
+            if (databaseKey(key) || key === 'mvu2shujuku_chat_transfer' || key === 'mvu2shujuku_openings' || key === 'mvu2shujuku_reply_swipes' || stripMvu && mvuKeys.includes(key)) continue;
             Object.defineProperty(result, key, { value: clone(item), enumerable: true, configurable: true, writable: true });
         }
         return result;

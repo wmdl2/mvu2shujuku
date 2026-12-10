@@ -34,6 +34,7 @@ function runtime(extra = {}) {
     // 新增正文路径的依赖仍取产品实际函数；本组不模拟正文保存，相关完整链见runtime-native。
     vm.runInContext(extract('    function scheduleMvuMessageWrite(', '    function scheduleGreetingMessageWrite('), context);
     vm.runInContext(extract('    function guardGreetingSource(', '    async function computeActiveGreetingSnapshot('), context);
+    vm.runInContext(extract('    const replyOwners =', '    // 会话级 per-chat'), context);
     return { context, switchChat: value => { chat = value; }, switchCard: value => { avatar = value; } };
 }
 
@@ -220,6 +221,8 @@ test('消息来源：更新周期 await 期间删楼、编辑或换 swipe，不�
             emitMvuEvent: async () => {}, scheduleWindowStatOverlay: (...args) => writes.push(args), dbgWarn() {} });
         vm.runInContext(extract('    async function applyPendingMessageUpdateBlocks()', '    // 前端开场白用 setChatMessages'), r.context);
         const pending = r.context.applyPendingMessageUpdateBlocks();
+        await Promise.resolve();
+        assert.equal(typeof release, 'function', '来源变化发生在更新计算已经开始后');
         if (mutation === 'delete') chat.pop();
         else if (mutation === 'edit') message.mes = '编辑后的更新块';
         else message.swipe_id += 1;

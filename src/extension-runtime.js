@@ -1260,23 +1260,26 @@ function installExtensionRuntime(window) {
         return nativeStatStorage.merge(window.MVU2SHUJUKU_CORE.statDataFromTables(activeLayout, resolved.template), 0);
     }
 
-    // The live tables belong to the outgoing greeting until the switch commits.
+    // The live tables belong to the outgoing candidate until the switch commits.
     // Park only its database state. Native script variables already follow the selected swipe.
-    function stageGreetingSwitch(change, database) {
-        const { first, scope, from, to } = change;
-        if (scope === null || !/^\d+:/.test(from) || from === to) return null;
-        const before = first.mvu2shujuku_openings;
+    function stageCandidateSwitch(change, database) {
+        const { message, scope, from, to } = change;
+        if (scope === null || !from || from === to || (!change.reply && !/^\d+:/.test(from))) return null;
+        const field = change.reply ? 'mvu2shujuku_reply_swipes' : 'mvu2shujuku_openings';
+        const before = message[field];
         const scopeKey = JSON.stringify(scope);
         const slots = { ...before?.[scopeKey]?.slots };
-        const fromSlot = from.split(':', 1)[0], toSlot = to.split(':', 1)[0];
+        const fromSlot = change.reply ? from : from.split(':', 1)[0];
+        const toSlot = change.reply ? to : to.split(':', 1)[0];
         delete slots[toSlot];
         if (fromSlot !== toSlot) slots[fromSlot] = { source: from, stat: database };
+        if (change.reply) for (const key of Object.keys(slots)) if (!change.keys.includes(key)) delete slots[key];
         const after = { ...before, [scopeKey]: { active: to, slots } };
-        first.mvu2shujuku_openings = after;
+        message[field] = after;
         return () => {
-            if (first.mvu2shujuku_openings !== after) return;
-            if (before === undefined) delete first.mvu2shujuku_openings;
-            else first.mvu2shujuku_openings = before;
+            if (message[field] !== after) return;
+            if (before === undefined) delete message[field];
+            else message[field] = before;
         };
     }
     async function computeActiveGreetingSnapshot(baseAll, sourceSnapshot, options = {}) {
@@ -1353,7 +1356,7 @@ function installExtensionRuntime(window) {
             if (!greetingState.ready) return;
             const source = activeGreetingSourceSnapshot();
             if (!source || mvuMessageWrites.has(source.first) ||
-                (source.multi && (getContextSafe().chat.length !== 1 || committingGreeting?.first === source.first))) return;
+                (source.multi && (getContextSafe().chat.length !== 1 || committingGreeting?.message === source.first))) return;
             const sourceFp = source.sourceFp;
             const scope = source.multi ? greetingArchiveScope(source.first) : null;
             if (source.multi && scope === null && typeof getAcuApi()?.getTableHistoryContext === 'function') return;
@@ -1407,7 +1410,7 @@ function installExtensionRuntime(window) {
                 return;
             }
             if (source.multi) {
-                session.greetingSwitch = { first: source.first, scope, from: previousSource, to: sourceFp };
+                session.greetingSwitch = { message: source.first, scope, from: previousSource, to: sourceFp };
                 const checkSource = session.validate;
                 session.validate = () => checkSource() && greetingArchiveScope(source.first) === scope;
             }
@@ -1437,6 +1440,77 @@ function installExtensionRuntime(window) {
     // 扩展成为唯一 runtime owner 后，卡内薄桥不再扫描消息更新块；这里接管首楼之后
     // 的 UpdateVariable/JSONPatch。已有 checkpoint 只建立基线，绝不重放历史消息。
     const messageUpdateStateByChat = Object.create(null);
+    // The live tables belong to the last committed candidate. ST moves swipe_info with
+    // its candidate on deletion; use its generation identity, falling back to the body
+    // for imported chats. Equal candidates still have distinct slots.
+    const replyOwners = new WeakMap();
+    function replyArchiveScope(message) {
+        try {
+            const scope = greetingArchiveScope(message);
+            if (scope !== null || typeof getAcuApi()?.getTableHistoryContext === 'function') return scope;
+            // Older APIs cannot identify the active isolation. A new reply has no
+            // frame yet, so require one unambiguous key across its inherited data.
+            const keys = new Set();
+            for (const row of getContextSafe().chat || []) {
+                for (const key of Object.keys(row?.TavernDB_ACU_IsolatedData || {})) keys.add(key);
+                if (keys.size > 1 || row === message) break;
+            }
+            return keys.size === 1 ? [...keys][0] : null;
+        } catch (_) { return null; }
+    }
+    function replyCandidateKeys(message, editedText) {
+        const counts = new Map();
+        return message.swipes.map((body, index) => {
+            const info = message.swipe_info?.[index];
+            const text = editedText !== undefined && index === (message.swipe_id || 0) ? editedText : body;
+            const stamp = info?.gen_started || info?.gen_finished || info?.send_date
+                ? JSON.stringify([info.gen_started, info.gen_finished, info.send_date])
+                : String(text).replace(/\s*<StatusPlaceHolderImpl\s*\/>\s*$/i, '');
+            const id = 's' + window.MVU2SHUJUKU_CORE.stableHash(stamp);
+            const count = counts.get(id) || 0;
+            counts.set(id, count + 1);
+            return id + '-' + count;
+        });
+    }
+    function replyCandidateSwitch(message, baseline = false) {
+        const slot = Number(message.swipe_id || 0);
+        if (!Array.isArray(message.swipes) || typeof message.swipes[slot] !== 'string' || chatTransferTools.contentRevision(message)) return null;
+        const scope = replyArchiveScope(message);
+        if (scope === null) return null;
+        // When the database has registered its own native-swipe branches, its
+        // replay covers more than the converted variables (including earlier floors).
+        const native = message.TavernDB_ACU_NativeSwipeState?.[scope];
+        if (Array.isArray(native?.entries)) {
+            const entry = native.entries.find(row => row?.body === message.swipes[slot] || row?.body === message.mes);
+            return entry ? { database: true, active: native.activeBody === entry.body } : null;
+        }
+        const keys = replyCandidateKeys(message), to = keys[slot];
+        const stored = message.mvu2shujuku_reply_swipes?.[JSON.stringify(scope)];
+        const owner = replyOwners.get(message);
+        const from = stored?.active || (owner?.scope === scope ? owner.key : null);
+        if (!from || from === to || (!stored && (baseline || keys.length === 1))) {
+            replyOwners.set(message, { scope, key: to, slot });
+            return null;
+        }
+        if (!stored && !message.swipes.some(text => messageUpdateBlocks(text))) {
+            replyOwners.set(message, { scope, key: to, slot });
+            return null;
+        }
+        return { message, scope, from, to, keys, reply: true, saved: stored?.slots?.[to]?.stat };
+    }
+    function baselineEditedReply(index) {
+        const message = getContextSafe().chat?.[index];
+        if (!(index > 0) || !message || message.is_user || chatTransferTools.contentRevision(message)) return;
+        const fp = messageUpdateFingerprint(message, index);
+        if (fp) messageUpdateState(autoInitChatId()).processed.add(fp);
+        const owner = replyOwners.get(message), slot = Number(message.swipe_id || 0);
+        if (!owner || owner.slot !== slot || !Array.isArray(message.swipes)) return;
+        const key = replyCandidateKeys(message, message.mes)[slot];
+        if (!key || key === owner.key) return;
+        const archive = message.mvu2shujuku_reply_swipes?.[JSON.stringify(owner.scope)];
+        if (archive?.active === owner.key) archive.active = key;
+        replyOwners.set(message, { ...owner, key });
+    }
     // 会话级 per-chat 状态随访问聊天数单调增长；按插入序保留最近若干条，被淘汰的
     // 聊天重进时按“新聊天”语义重建基线/指纹（与首次进入一致，无重放风险）。
     const CHAT_STATE_KEEP = 40;
@@ -1462,7 +1536,9 @@ function installExtensionRuntime(window) {
     }
     function messageUpdateState(chatKey) {
         const key = runtimeScopedChatKey(chatKey);
-        if (!messageUpdateStateByChat[key]) messageUpdateStateByChat[key] = { baselined: false, running: false, processed: new Set(), pending: new Set() };
+        if (!messageUpdateStateByChat[key]) messageUpdateStateByChat[key] = {
+            baselined: false, running: false, processed: new Set(), pending: new Set(), deliveries: new WeakMap(),
+        };
         pruneChatKeyedObject(messageUpdateStateByChat);
         return messageUpdateStateByChat[key];
     }
@@ -1502,6 +1578,7 @@ function installExtensionRuntime(window) {
                 if (!chat[i] || chat[i].is_user) continue;
                 const fp = messageUpdateFingerprint(chat[i], i);
                 if (fp) st.processed.add(fp);
+                if (i > 0 && i === chat.length - 1) replyCandidateSwitch(chat[i], true);
             }
             st.baselined = true;
         } catch (e) {}
@@ -1511,67 +1588,101 @@ function installExtensionRuntime(window) {
         const chatKey = autoInitChatId();
         const greetingState = greetingInitState(chatKey);
         const st = messageUpdateState(chatKey);
-        if (!greetingState.ready || !st.baselined || st.running) return;
-        st.running = true;
-        try {
-            const ctx = getContextSafe();
-            const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
-            if (ctx.generating === true || ctx.isStreaming === true) return;
-            // 首楼由 applyActiveGreetingInitvar 合并为一次初始化；这里只处理后续楼层。
-            for (let i = 1; i < chat.length; i++) {
-                const message = chat[i];
-                if (!message || message.is_user || message.is_system || message.role === 'user' || message.role === 'system' ||
-                    String(message.name || '') === 'System' || mvuMessageWrites.has(message)) continue;
-                const fp = messageUpdateFingerprint(message, i);
-                if (!fp || st.processed.has(fp) || st.pending.has(fp)) continue;
-                if (!isRuntimeSessionCurrent(session)) break;
-                // 任务不能只绑定聊天：删除、编辑或切换来源消息后，旧更新块也必须失效。
-                // 同一守卫贯穿事件 await、合并窗口、重试以及每次实际数据库调用。
-                const messageSession = bindWriteTarget(captureRuntimeSession(() => {
-                    const currentChat = getContextSafe().chat;
-                    return Array.isArray(currentChat) && currentChat[i] === message &&
-                        messageUpdateFingerprint(message, i) === fp;
-                }));
-                messageSession.messageUpdate = true;
-                messageSession.businessEventEmitted = true;
-                const text = chatTransferTools.commandText(message, String(message.mes ?? message.message ?? ''));
-                st.pending.add(fp);
-                messageUpdatesInProgress.add(message);
-                const swipe = Number(message.swipe_id || 0);
-                let settled = false;
-                try {
-                    const current = window.getAllVariables ? window.getAllVariables() : { stat_data: {}, display_data: {}, delta_data: {} };
-                    const nextWrap = await runMvuUpdateCycle(text, current);
+        if (!greetingState.ready || !st.baselined) return;
+        if (st.running) { st.rescan = true; return st.running; }
+        st.running = Promise.resolve().then(async () => {
+            do {
+                st.rescan = false;
+                await processMessageUpdateBlocks(st, session, chatKey);
+            } while (st.rescan && isRuntimeSessionCurrent(session));
+        });
+        try { await st.running; } finally { st.running = null; }
+    }
+    async function processMessageUpdateBlocks(st, session, chatKey) {
+        const ctx = getContextSafe();
+        const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+        if (ctx.generating === true || ctx.isStreaming === true) return;
+        let latestAi = chat.length - 1;
+        while (latestAi >= 0 && (!chat[latestAi] || chat[latestAi].is_user)) latestAi--;
+        // 首楼由 applyActiveGreetingInitvar 合并为一次初始化；这里只处理后续楼层。
+        for (let i = 1; i < chat.length; i++) {
+            const message = chat[i];
+            if (!message || message.is_user || message.is_system || message.role === 'user' || message.role === 'system' ||
+                String(message.name || '') === 'System' || mvuMessageWrites.has(message)) continue;
+            // The public import writes the latest AI floor. Historical edits
+            // and candidate inspection must never write into a later reply.
+            if (i !== latestAi && message.swipes?.length > 1) continue;
+            const candidate = i === latestAi ? replyCandidateSwitch(message) : null;
+            const fp = messageUpdateFingerprint(message, i);
+            // The database registers a new candidate with its pre-reply tables.
+            // Only a received message runs MVU commands. Revisits use the stored tables.
+            if (candidate?.database && (!candidate.active || st.deliveries.get(message) !== fp)) continue;
+            const change = candidate?.reply ? candidate : null;
+            if ((!change && (!fp || st.processed.has(fp))) || st.pending.has(fp)) continue;
+            if (!isRuntimeSessionCurrent(session)) break;
+            // 任务不能只绑定聊天：删除、编辑或切换来源消息后，旧更新块也必须失效。
+            // 同一守卫贯穿事件 await、合并窗口、重试以及每次实际数据库调用。
+            const swipe = Number(message.swipe_id || 0);
+            const messageSession = bindWriteTarget(captureRuntimeSession(() => {
+                const currentChat = getContextSafe().chat;
+                return Array.isArray(currentChat) && currentChat[i] === message &&
+                    Number(message.swipe_id || 0) === swipe && (!change || replyArchiveScope(message) === change.scope) &&
+                    messageUpdateFingerprint(message, i) === fp;
+            }));
+            messageSession.messageUpdate = true;
+            if (change) {
+                messageSession.replySwitch = change;
+                if (change.saved) messageSession.rawAuthorWrite = true;
+                st.switching = message;
+            }
+            messageSession.businessEventEmitted = true;
+            const text = chatTransferTools.commandText(message, String(message.mes ?? message.message ?? ''));
+            st.pending.add(fp);
+            messageUpdatesInProgress.add(message);
+            let settled = false;
+            try {
+                let current;
+                if (change?.saved) {
+                    current = nativeStatStorage.merge({ stat_data: change.saved }, i);
+                } else if (change) {
+                    await prepareDatabaseHistory({ message_id: i - 1 }, false, [i - 1]);
                     assertRuntimeSession(messageSession);
-                    const updateContext = { variables: nextWrap, message_content: text };
+                    current = readDatabaseMessageHistory(i - 1);
+                    if (!current?.stat_data) throw new Error('未能读取此候选的前楼变量');
+                } else current = window.getAllVariables ? window.getAllVariables() : { stat_data: {}, display_data: {}, delta_data: {} };
+                const updateContext = { variables: current, message_content: text };
+                let nextWrap = current;
+                if (fp && !change?.saved) {
+                    nextWrap = await runMvuUpdateCycle(text, current);
+                    updateContext.variables = nextWrap;
+                    assertRuntimeSession(messageSession);
                     await emitMvuEvent('mag_before_message_update', updateContext);
                     assertRuntimeSession(messageSession);
-                    const finalWrap = updateContext.variables || nextWrap;
-                    const beforeJson = JSON.stringify(current.stat_data || {});
-                    const afterJson = JSON.stringify((finalWrap && finalWrap.stat_data) || {});
-                    if (beforeJson === afterJson) {
-                        settled = true;
-                    } else {
-                        settled = await new Promise((resolve) => {
-                            scheduleWindowStatOverlay(finalWrap.stat_data || {}, (ok) => resolve(!!ok), false, false, chatKey, messageSession);
-                        });
-                    }
-                    if (settled && isRuntimeSessionCurrent(messageSession)) {
-                        scheduleMvuMessageWrite(message, i, text, updateContext.message_content, swipe, () => {
-                            const rewrittenFp = messageUpdateFingerprint(message, i);
-                            if (rewrittenFp) st.processed.add(rewrittenFp);
-                        });
-                    }
-                } catch (e) {
-                    dbgWarn('[消息更新块] 第 ' + i + ' 楼执行失败:', e);
                 }
-                messageUpdatesInProgress.delete(message);
-                st.pending.delete(fp);
-                if (settled) st.processed.add(fp);
-                else break; // 数据库尚未落定，保留后续顺序并等待下次事件重试
+                const finalWrap = updateContext.variables || nextWrap;
+                if (!change && JSON.stringify(current.stat_data || {}) === JSON.stringify(finalWrap.stat_data || {})) {
+                    settled = true;
+                } else {
+                    settled = await new Promise((resolve) => {
+                        scheduleWindowStatOverlay(finalWrap.stat_data || {}, (ok) => resolve(!!ok), false, false, chatKey, messageSession);
+                    });
+                }
+                if (settled && isRuntimeSessionCurrent(messageSession)) {
+                    if (change) replyOwners.set(message, { scope: change.scope, key: change.to, slot: swipe });
+                    else replyCandidateSwitch(message, true);
+                    if (!change?.saved && fp) scheduleMvuMessageWrite(message, i, text, updateContext.message_content, swipe, () => baselineEditedReply(i));
+                }
+            } catch (e) {
+                dbgWarn('[消息更新块] 第 ' + i + ' 楼执行失败:', e);
             }
-        } finally {
-            st.running = false;
+            messageUpdatesInProgress.delete(message);
+            st.switching = null;
+            st.pending.delete(fp);
+            if (!settled) break; // 数据库尚未落定，保留后续顺序并等待下次事件重试
+            if (fp) {
+                st.processed.add(fp);
+                if (st.deliveries?.get(message) === fp) st.deliveries.delete(message);
+            }
         }
     }
 
@@ -1778,6 +1889,13 @@ function installExtensionRuntime(window) {
                         const msg = getContextSafe().chat?.[0];
                         if (msg) receivedFirstReplies.add(msg.swipe_info?.[msg.swipe_id || 0] || msg);
                     }
+                    if (messageId > 0) {
+                        const message = getContextSafe().chat?.[messageId];
+                        if (message?.swipes?.length > 1) {
+                            const fp = messageUpdateFingerprint(message, messageId);
+                            if (fp) messageUpdateState(autoInitChatId()).deliveries.set(message, fp);
+                        }
+                    }
                     captureVariableView();
                     scheduleReplyStatusCleanup(messageId);
                     scheduleConvertedWork(autoInitDatabase, 600);
@@ -1799,9 +1917,16 @@ function installExtensionRuntime(window) {
                 // 开场白切换/首楼换 swipe：只补建表/占位符（锚点由插件自身管理）
                 for (const evName of [et.MESSAGE_SWIPED, et.MESSAGE_UPDATED, et.MESSAGE_EDITED]) {
                     if (evName && typeof evName === 'string') {
-                        es.on(evName, () => {
+                        es.on(evName, messageId => {
                             if (!hasConvertedRuntime()) return;
-                            if (evName === et.MESSAGE_SWIPED) captureVariableView();
+                            if (evName === et.MESSAGE_EDITED) baselineEditedReply(Number(messageId));
+                            if (evName === et.MESSAGE_SWIPED) {
+                                captureVariableView();
+                                const chat = getContextSafe().chat, id = Number(messageId);
+                                if (id > 0 && id === chat?.length - 1 && replyCandidateSwitch(chat[id])?.reply) {
+                                    applyPendingMessageUpdateBlocks();
+                                }
+                            }
                             scheduleConvertedWork(autoInitDatabase, 300);
                             scheduleConvertedWork(applyActiveGreetingInitvar, 1200);
                             scheduleConvertedWork(applyPendingMessageUpdateBlocks, 1500);
@@ -2394,6 +2519,20 @@ function installExtensionRuntime(window) {
         try {
             if (attempt?.error) throw attempt.error;
             if (attempt?.cancelled) throw new Error('本次生成已取消');
+            const chat = getContextSafe().chat || [];
+            const index = chat.findLastIndex(row => row && !row.is_user);
+            const message = chat[index];
+            if (index > 0 && message?.swipes?.length > 1 && typeof message.swipes[message.swipe_id] === 'string') {
+                const state = messageUpdateState(autoInitChatId());
+                if (state.switching === message || replyCandidateSwitch(message)?.reply) {
+                    const session = bindWriteTarget(attempt?.session || captureRuntimeSession());
+                    const settling = applyPendingMessageUpdateBlocks();
+                    await (attempt ? Promise.race([settling, attempt.promise]) : settling);
+                    if (attempt?.cancelled) throw new Error('本次生成已取消');
+                    assertRuntimeSession(session);
+                    if (replyCandidateSwitch(message)?.reply) throw new Error('当前回复候选的变量尚未保存');
+                }
+            }
             await waitForPendingStatWrites(attempt?.session || captureRuntimeSession(), attempt);
         } catch (error) {
             abort(true);
@@ -2782,6 +2921,7 @@ function installExtensionRuntime(window) {
             if (pendingSource.messageUpdate || queuedGreeting) writeSession = {
                 ...requestedSession,
                 ...(pendingSource.messageUpdate ? { messageUpdate: true } : {}),
+                ...(pendingSource.replySwitch ? { replySwitch: pendingSource.replySwitch } : {}),
                 ...(queuedGreeting ? { greetingSwitch: queuedGreeting } : {}),
                 validate: () => isRuntimeSessionCurrent(requestedSession) && isRuntimeSessionCurrent(pendingSource),
             };
@@ -2853,8 +2993,8 @@ function installExtensionRuntime(window) {
             // 是否已安排重试（重试会携带同一回调，最终落定时才通知调用方）。
             let settledOk = false;
             let nativeWrite = null;
-            let undoGreetingSwitch = null;
-            let greetingSaved = false;
+            let undoSwipeChange = null;
+            let swipeSaved = false;
             let retryScheduled = false;
             let writeUnsettled = false;
             try {
@@ -2866,8 +3006,9 @@ function installExtensionRuntime(window) {
                     dbgWarn(' Mvu 合并写库被跳过：聊天已切换（' + writeChatKey + ' → ' + nowChatKey + '），丢弃待写快照。');
                     return;
                 }
-                const api = runtimeApiForSession(getAcuApi(), writeSession, writeSession.greetingSwitch ? (method, result) => {
-                    if (method === 'importTableAsJson' && (result === true || result?.success === true)) greetingSaved = true;
+                const swipeChange = writeSession.greetingSwitch || writeSession.replySwitch;
+                const api = runtimeApiForSession(getAcuApi(), writeSession, swipeChange ? (method, result) => {
+                    if (method === 'importTableAsJson' && (result === true || result?.success === true)) swipeSaved = true;
                 } : undefined);
                 if (api && activeLayout) {
                     // 插件自己的事务管线负责 checkpoint/落盘；这里只做运行时就绪等待与差异写入。
@@ -3004,7 +3145,7 @@ function installExtensionRuntime(window) {
                     const fullPrev = nativeStatStorage.merge({ stat_data: prev }).stat_data;
                     let effectiveTarget = (() => {
                         if (!target || typeof target !== 'object') return prev || {};
-                        if (storageEnabled || writeSession.greetingSwitch) return JSON.parse(JSON.stringify(target));
+                        if (storageEnabled || swipeChange) return JSON.parse(JSON.stringify(target));
                         const out = JSON.parse(JSON.stringify(prev || {}));
                         // 切卡隔离：前端可能缓存上一张卡的 stat_data（target 混入当前布局外的组）。
                         // 只接受当前布局内的顶层组，布局外的组一律丢弃，避免串卡数据写进当前聊天。
@@ -3047,7 +3188,7 @@ function installExtensionRuntime(window) {
                         effectiveTarget = nativeStatStorage.combine(nativeStatStorage.split(effectiveTarget).database,
                             nativeStatStorage.split(target).native);
                     }
-                    if (!writeSession.rawAuthorWrite || (!storageEnabled && !writeSession.greetingSwitch)) effectiveTarget = await validateCardStat(effectiveTarget, writeSession.schemaProof);
+                    if (!writeSession.rawAuthorWrite || (!storageEnabled && !swipeChange)) effectiveTarget = await validateCardStat(effectiveTarget, writeSession.schemaProof);
                     assertRuntimeSession(writeSession);
                     const fullEffectiveTarget = effectiveTarget;
                     if (storageEnabled) effectiveTarget = nativeStatStorage.split(fullEffectiveTarget).database;
@@ -3068,7 +3209,7 @@ function installExtensionRuntime(window) {
                     // 通用实现：用卡自己的模板初始行做基准，任何转换卡都适用；只拦“回退到模板默认”的写回。
                     try {
                         const tplGuard = cachedTemplateForCurrentCard();
-                        if (!isInitializationWrite && tplGuard && effectiveTarget && typeof effectiveTarget === 'object') {
+                        if (!isInitializationWrite && !swipeChange && tplGuard && effectiveTarget && typeof effectiveTarget === 'object') {
                             for (const L of (Array.isArray(activeLayout) ? activeLayout : [])) {
                                 if (L.kind !== 'singleton') continue;
                                 const tplSheet = Object.values(tplGuard).find(function (s) { return s && s.name === L.table; });
@@ -3169,10 +3310,8 @@ function installExtensionRuntime(window) {
                             sharedStateWindow.__mvu2shujukuSuppressTableMvuEnded = (Number(sharedStateWindow.__mvu2shujukuSuppressTableMvuEnded) || 0) + 1;
                             tableBroadcastSuppressed = true;
                             nativeWrite = nativeStatStorage.stage(fullEffectiveTarget, writeSession);
-                            if (writeSession.greetingSwitch) {
-                                committingGreeting = writeSession.greetingSwitch;
-                                undoGreetingSwitch = stageGreetingSwitch(committingGreeting, prev);
-                            }
+                            if (writeSession.greetingSwitch) committingGreeting = writeSession.greetingSwitch;
+                            if (swipeChange) undoSwipeChange = stageCandidateSwitch(swipeChange, prev);
                             const needsReplySnapshot = replySnapshot || !!(writeSession.writeTarget && !writeSession.writeTarget.canUseCrud());
                             const currentReplyBatch = !needsReplySnapshot && writeSession.writeTarget &&
                                 (writeSession.writeTarget.index > 0 || !isInitializationWrite);
@@ -3300,10 +3439,10 @@ function installExtensionRuntime(window) {
                         // 整表快速路径内的 importTableAsJson/initGameSession 已由插件以
                         // strictSave 提交；此处再保存一次会与卡内重载争用宿主保存锁。
                         // 仅逐格 CRUD 路径需要这层等待。
-                        if ((nativeWrite?.changed || undoGreetingSwitch) && bulkInit !== true && !saveFn2) throw new Error('酒馆消息保存接口不可用');
-                        if (!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoGreetingSwitch || n > 0) && bulkInit !== true) {
+                        if ((nativeWrite?.changed || undoSwipeChange) && bulkInit !== true && !saveFn2) throw new Error('酒馆消息保存接口不可用');
+                        if (!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoSwipeChange || n > 0) && bulkInit !== true) {
                             await Promise.resolve(saveFn2());
-                            if (undoGreetingSwitch) greetingSaved = true;
+                            if (undoSwipeChange) swipeSaved = true;
                             assertRuntimeSession(writeSession);
                             dbg('[保存] 写库后已等待酒馆保存完成。');
                         }
@@ -3326,9 +3465,10 @@ function installExtensionRuntime(window) {
                         let hadInternal = false;
                         try { if (effectiveTarget && typeof effectiveTarget === 'object' && effectiveTarget.$internal === undefined) { effectiveTarget.$internal = { display_data: afterMvu.display_data, delta_data: afterMvu.delta_data }; hadInternal = true; } } catch (e) {}
                         if (bulkInit && !replySnapshot && !writeSession.rawAuthorWrite) emitMvuEvent('mag_variable_initialized', afterMvu, 0);
-                        dispatchVariableUpdateEnded(afterMvu, { stat_data: fullPrev, display_data: fullPrev, delta_data: {}, initialized_lorebooks: {} }, !!(writeSession.businessEventEmitted || writeSession.rawAuthorWrite));
+                        dispatchVariableUpdateEnded(afterMvu, { stat_data: fullPrev, display_data: fullPrev, delta_data: {}, initialized_lorebooks: {} }, !!(writeSession.businessEventEmitted || writeSession.rawAuthorWrite), !!(isInitializationWrite || writeSession.messageUpdate || swipeChange));
                         try { if (hadInternal) delete effectiveTarget.$internal; } catch (e) {}
                     }
+                    if (afterMvu && (isInitializationWrite || writeSession.messageUpdate || swipeChange)) refreshStaleReplyFrontends(afterMvu);
                     // 写入已落定（含“差异无操作”）：调用方（如开场分支注入）可在此时提交指纹
                     settledOk = !writeUnsettled;
                     if (settledOk && writeSession.greetingSwitch) writeSession.greetingSwitch.completed = true;
@@ -3339,9 +3479,9 @@ function installExtensionRuntime(window) {
                 dbgWarn(' Mvu 合并写入异常:', e);
             } finally {
                 if (writeSession.greetingSwitch && committingGreeting === writeSession.greetingSwitch) committingGreeting = null;
-                if (!settledOk && !greetingSaved) {
+                if (!settledOk && !swipeSaved) {
                     nativeWrite?.rollback();
-                    undoGreetingSwitch?.();
+                    undoSwipeChange?.();
                 }
                 if (statWriteOverlayGen === gen) {
                     pendingStatWrite = null;
@@ -3409,6 +3549,36 @@ function installExtensionRuntime(window) {
                 value: JSON.parse(JSON.stringify(after)),
             };
         } catch (e) { frontendCommittedMvuRead = null; }
+    }
+    // Message HTML may synchronously reread the old floor during the author's
+    // mutable update event. Only recover a mounted frame which actually observed
+    // a different state. A second global event would run business listeners twice.
+    function rememberReplyFrontendRead(frame, index, data) {
+        try {
+            if (!data?.stat_data || !/^TH-message--/.test(frame.frameElement?.id || '')) return;
+            const view = captureVariableView();
+            if (view.index !== index) return;
+            const reads = view.frontendReads ||= new Map();
+            if (reads.get(frame)?.document === frame.document) return;
+            for (const other of reads.keys()) if (!other.frameElement?.isConnected) reads.delete(other);
+            reads.set(frame, { document: frame.document, stat: data.stat_data });
+        } catch (_) {}
+    }
+    function refreshStaleReplyFrontends(after) {
+        const view = captureVariableView(), reads = view.frontendReads;
+        if (!reads?.size) return;
+        const expected = canonicalJsonForSync(after.stat_data);
+        for (const [frame, read] of reads) {
+            reads.delete(frame);
+            try {
+                if (!frame.frameElement?.isConnected || frame.document !== read.document) continue;
+                if (canonicalJsonForSync(read.stat) === expected) continue;
+                hostWindow.setTimeout(() => {
+                    if (view !== captureVariableView() || frame.document !== read.document) return;
+                    frontendReadiness.request(frame, expected);
+                }, 0);
+            } catch (_) {}
+        }
     }
     function readFrontendCommittedMvuRead() {
         try {
@@ -3735,7 +3905,7 @@ function installExtensionRuntime(window) {
             };
         } catch (e) { pendingLateFrontendUpdate = null; }
     }
-    function dispatchVariableUpdateEnded(after, before, eventAlreadyEmitted) {
+    function dispatchVariableUpdateEnded(after, before, eventAlreadyEmitted, refreshReadFrames) {
         try {
             if (!activeLayout) return;
             if (!eventAlreadyEmitted && (tableBusinessRunning || (pendingStatWrite != null && pendingStatWriteSession && pendingStatWriteSession.businessEventEmitted))) return;
@@ -3762,7 +3932,8 @@ function installExtensionRuntime(window) {
             // 重生成会先删除旧 AI 消息及其状态栏 iframe。变量更新可能在
             // 新 iframe 挂载前已广播；保留一份 10s 的一次性载荷，新 iframe
             // 出现后定向时序补发。无 iframe 变化时不会多发事件。
-            armLateFrontendUpdate(safeAfter, safeBefore);
+            if (eventAlreadyEmitted && refreshReadFrames) pendingLateFrontendUpdate = null;
+            else armLateFrontendUpdate(safeAfter, safeBefore);
             try { reentryNotifyFingerprint = chatKey + '|' + canonicalJsonForSync(safeAfter.stat_data || {}); } catch (e) {}
             // 作者回调只收到副本，晚挂载也在发送前复制；私有后态可作为下一轮的 before。
             lastVariableUpdateSnapshot = safeAfter;
@@ -4762,7 +4933,9 @@ function installExtensionRuntime(window) {
                 readAll: receiver => {
                     assertRuntimeSession(shimSession);
                     const id = currentVariableApi.messageIdForWindow(receiver);
-                    return readDatabaseVariables({ type: 'message', message_id: id });
+                    const data = readDatabaseVariables({ type: 'message', message_id: id });
+                    rememberReplyFrontendRead(receiver, id, data);
+                    return data;
                 },
                 prepareMessages: indices => indices.length ? databaseMessageHistory.prepare(indices) : Promise.resolve(),
                 readMessageVariables: (id, swipe) => {
