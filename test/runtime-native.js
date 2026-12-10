@@ -113,7 +113,7 @@ function plainGreetingSource(metadata) {
     const first = { mes: '公开开场。', is_user: false };
     return vm.runInNewContext(source.slice(start, end) + '\nactiveGreetingSourceSnapshot;', {
         window: { MVU2SHUJUKU_CORE: core }, getContextSafe: () => ({ chat: [first] }),
-        readCardApiMetadata: () => metadata,
+        readCardApiMetadata: () => metadata, chatTransferTools: core.getChatTransferFactory()(),
     });
 }
 
@@ -370,7 +370,7 @@ test('消息更新块：普通正文也缓存，切换分支或编辑后重扫�
     const end = source.indexOf('    function baselineMessageUpdateBlocks(', start);
     let scans = 0;
     const fingerprint = vm.runInNewContext(source.slice(start, end) + '\nmessageUpdateFingerprint;', {
-        window: {},
+        window: {}, chatTransferTools: core.getChatTransferFactory()(),
         messageUpdateBlocks: text => { scans++; return text.startsWith('<UpdateVariable>') ? text : ''; },
     });
     const message = { mes: '普通正文', swipe_id: 0 };
@@ -685,6 +685,7 @@ test("旧布局：占位符维护：原版 ST 和 TT 虚拟化保留助手刷新
     for (const mode of ['st', 'managed', 'static', 'static-identical']) {
         const calls = [], rendered = [];
         const h = await nativeRuntime(placeholderCard(), ({ win, context }) => {
+            context.chat[0].gen_started = '2026-01-01T00:00:00Z'; // 首楼也可能是生成的回复。
             context.event_types = { CHAT_CHANGED: 'chat_changed', CHARACTER_MESSAGE_RENDERED: 'rendered' };
             context.setChatMessages = async (messages, options) => { calls.push(options.refresh); context.chat[0].mes = messages[0].message; };
             context.updateMessageBlock = (id, msg) => { rendered.push(id); assert.strictEqual(msg, context.chat[0]); };
@@ -705,6 +706,7 @@ test("旧布局：占位符维护：原版 ST 和 TT 虚拟化保留助手刷新
 test("旧布局：占位符维护：等待保存时切聊天不刷新新聊天，保存拒绝可由下一事件重试", async () => {
     let release, renders = 0, attempts = 0;
     const h = await nativeRuntime(placeholderCard(), ({ win, context }) => {
+        context.chat[0].gen_started = '2026-01-01T00:00:00Z';
         context.event_types = { CHAT_CHANGED: 'chat_changed', CHARACTER_MESSAGE_RENDERED: 'rendered' };
         win.__TAURITAVERN__ = { api: { chatSurface: { isManagedOwnershipRequired: () => false } } };
         context.updateMessageBlock = () => { renders++; };
@@ -712,7 +714,7 @@ test("旧布局：占位符维护：等待保存时切聊天不刷新新聊天�
     });
     await h.context.eventSource.emit('chat_changed'); await h.advance(1300);
     assert.strictEqual(attempts, 1);
-    h.context.chatId = 'native-B'; h.context.chat = [{ is_user: false, mes: '新聊天' }];
+    h.context.chatId = 'native-B'; h.context.chat = [{ is_user: false, mes: '新聊天', gen_started: '2026-01-01T00:01:00Z' }];
     release(); await h.advance(0);
     assert.strictEqual(renders, 0);
     assert.strictEqual(h.context.chat[0].mes, '新聊天');
@@ -1111,6 +1113,118 @@ async function settleGold(h, gold) {
     return result;
 }
 
+test('预置开场：保留作者占位符，普通生成回复继续补栏', async () => {
+    const h = await nativeRuntime(placeholderCard(), replyStatusOptions);
+    const marker = '<StatusPlaceHolderImpl/>', first = h.context.chat[0];
+    const writes = [];
+    h.context.setChatMessages = async ([change]) => {
+        writes.push(change.message_id); h.context.chat[change.message_id].mes = change.message;
+    };
+    for (const text of ['选择路线', '第二开场\n' + marker]) {
+        first.mes = text;
+        await h.context.eventSource.emit('received', 0, 'first_message');
+        await h.context.eventSource.emit('chat_changed');
+        await h.advance(3500);
+        assert.equal(first.mes, text);
+    }
+    first.mes = '首楼实际生成的回复';
+    await h.context.eventSource.emit('received', 0, 'normal');
+    await h.advance(2500);
+    assert.equal(first.mes, '首楼实际生成的回复\n\n' + marker);
+    h.context.chat.push(reply('生成的回复'));
+    await h.context.eventSource.emit('received', 1);
+    await h.advance(2500);
+    assert.equal(h.context.chat[1].mes, '生成的回复\n\n' + marker);
+    assert.deepEqual(writes, [0, 1]);
+});
+
+test('聊天迁移：临时准备楼保持纯占位，完成后的生成回复恢复正常补栏', async () => {
+    const h = await nativeRuntime(placeholderCard(), replyStatusOptions);
+    const marker = { status: 'preparing', token: '本次复制' };
+    (h.context.chatMetadata ||= {}).mvu2shujuku_chat_transfer = marker;
+    const msg = reply('[迁移准备中]'); h.context.chat.push(msg);
+    const writes = [];
+    h.context.setChatMessages = async ([change]) => { writes.push(change.message); msg.mes = change.message; };
+    await h.context.eventSource.emit('received', 1); await h.context.eventSource.emit('ended'); await h.advance(8000);
+    assert.equal(msg.mes, '[迁移准备中]'); assert.deepEqual(writes, []);
+    marker.status = 'complete'; msg.mes = '迁移完成后的回复';
+    await h.context.eventSource.emit('received', 1); await h.advance(3500);
+    assert.deepEqual(writes, ['迁移完成后的回复\n\n<StatusPlaceHolderImpl/>']);
+});
+
+test('预置开场：完整初值、增量、纯文本、相同指令及已保存的各候选独立恢复', async () => {
+    const source = require('./synthetic-card')();
+    const add = '<UpdateVariable>_.add("状态.金币",2);</UpdateVariable>';
+    const greetings = [source.data.first_mes, source.data.first_mes + '第二开场',
+        '<initvar>{"状态":{"生命":80,"金币":30},"背包":[]}</initvar>第三开场', add, '同样的指令' + add, '纯文本'];
+    source.data.alternate_greetings = greetings.slice(1);
+    const start = async saved => {
+        const h = await nativeRuntime(source, ({ win, context, tables }) => {
+            win.__MVU2SHUJUKU_YAML_LIBS__ = require('../src/vendor/mvu-yaml-libs');
+            context.event_types.MESSAGE_SWIPED = 'swiped';
+            if (saved) {
+                context.chat = clone(saved.chat);
+                Object.assign(tables, clone(saved.tables));
+            } else Object.assign(context.chat[0], { mes: greetings[0], swipe_id: 0, swipes: [...greetings] });
+        }, core.convert);
+        if (process.env.TEST_VERBOSE) h.win.__mvu2shujukuDebug = true;
+        observeHostWrites(h); await h.advance(9000);
+        return h;
+    };
+    const choose = async (h, slot, gold, life = 100) => {
+        const message = h.context.chat[0];
+        message.swipe_id = slot; message.mes = greetings[slot];
+        await h.context.eventSource.emit('swiped', 0);
+        await h.advance(9000);
+        const layout = JSON.parse(h.context.characters[0].extensions.mvu2shujuku.layout);
+        assert.deepEqual(clone(core.statDataFromTables(layout, h.tables).stat_data.状态), { 生命: life, 金币: gold });
+        assert.deepEqual(clone(h.win.Mvu.getMvuData().stat_data.状态), { 生命: life, 金币: gold });
+    };
+    let h = await start();
+    await choose(h, 1, 10);
+    await choose(h, 2, 30, 80);
+    await choose(h, 1, 10);
+    await choose(h, 2, 30, 80);
+    await choose(h, 3, 12);
+    assert.equal(await settleGold(h, 17), true);
+    await choose(h, 4, 12);
+    await choose(h, 5, 10);
+    h = await start({ chat: h.context.chat, tables: h.tables });
+    await choose(h, 3, 17);
+    await choose(h, 4, 12);
+
+    const imported = h.api.importTableAsJson;
+    const before = clone(h.context.chat[0].mvu2shujuku_openings);
+    let extraSaves = 0;
+    h.context.saveChatConditional = async () => { extraSaves++; };
+    h.api.importTableAsJson = async () => false;
+    const select = async slot => {
+        Object.assign(h.context.chat[0], { swipe_id: slot, mes: greetings[slot] });
+        await h.context.eventSource.emit('swiped', 0);
+    };
+    await select(2); await h.advance(3000);
+    assert.deepEqual(clone(h.context.chat[0].mvu2shujuku_openings), before, '宿主拒绝写入时恢复原候选归属');
+    assert.equal(extraSaves, 0, '宿主拒绝时不能另存未提交的开场归属');
+    h.api.importTableAsJson = imported;
+    await choose(h, 2, 30, 80);
+    assert.equal(extraSaves, 0, '整表已随宿主提交时无需再次保存聊天');
+    await choose(h, 4, 12);
+
+    let releaseImport;
+    h.api.importTableAsJson = async (...args) => {
+        const result = await imported(...args);
+        await new Promise(resolve => { releaseImport = resolve; });
+        return result;
+    };
+    await select(2); await h.advance(3000);
+    assert.equal(typeof releaseImport, 'function');
+    await select(4);
+    h.api.importTableAsJson = imported;
+    releaseImport();
+    await choose(h, 4, 12);
+    await choose(h, 2, 30, 80);
+});
+
 test("旧布局：写入楼层：真实运行时新楼一次快照、随后差量，无变化不建帧", async () => {
     const h = await nativeRuntime(), calls = observeHostWrites(h);
     const opening = JSON.stringify(h.context.chat[0]);
@@ -1348,6 +1462,81 @@ function replyStatusOptions({ win, context }) {
     context.event_types = { CHAT_CHANGED: 'chat_changed', MESSAGE_RECEIVED: 'received', GENERATION_ENDED: 'ended', CHARACTER_MESSAGE_RENDERED: 'rendered' };
 }
 function reply(text) { return { is_user: false, mes: text, swipe_id: 0 }; }
+
+test('正文切稿：原稿和优化稿共用一次变量结算，状态栏只出现在显示副本', async () => {
+    const element = { firstChild: {} }, views = [], writes = [];
+    const h = await nativeRuntime(placeholderCard(), options => {
+        const { context, win } = options;
+        replyStatusOptions(options);
+        context.event_types.MESSAGE_UPDATED = 'updated';
+        const first = new Map(), last = new Map(), emit = context.eventSource.emit.bind(context.eventSource);
+        context.eventSource.makeFirst = (name, fn) => first.set(name, fn);
+        context.eventSource.makeLast = (name, fn) => last.set(name, fn);
+        context.eventSource.emit = async (name, ...args) => {
+            await first.get(name)?.(...args);
+            if (name === 'updated') assert.equal(context.chat[args[0]].extra.display_text, undefined, '编辑阶段先交给原生翻译');
+            await emit(name, ...args); await last.get(name)?.(...args);
+        };
+        win.document.querySelector = selector => selector === '#chat .mes[mesid="1"] .mes_text' ? element : null;
+        context.updateMessageBlock = (_id, message) => { views.push(message.extra.display_text); element.firstChild = {}; };
+        context.setChatMessages = async ([change]) => { writes.push(change); context.chat[change.message_id].mes = change.message; };
+    });
+    observeHostWrites(h);
+    await settleGold(h, 10);
+    const block = amount => '<UpdateVariable>_.add("状态.金币",' + amount + ');</UpdateVariable>';
+    const original = '原稿' + block(2), optimized = '优化稿' + block(3) + '<status_current_variable>显示旧值</status_current_variable>';
+    const slot = { originalContent: original, optimizedContent: optimized, activeVersion: 'optimized' };
+    const msg = { ...reply(optimized), swipes: [optimized], extra: { _acu_content_replace_revisions: { 0: slot } } };
+    h.context.chat.push(msg);
+    const show = async (body, version, event) => {
+        msg.mes = body; msg.swipes[0] = body; slot.activeVersion = version;
+        const saved = JSON.stringify([msg.swipes, msg.extra]);
+        element.firstChild = {};
+        await h.context.eventSource.emit(event, 1);
+        await h.context.eventSource.emit('rendered', 1);
+        await h.advance(6000);
+        assert.equal(msg.mes, body);
+        assert.equal(JSON.stringify([msg.swipes, msg.extra]), saved);
+        assert.equal(views.at(-1), body.replace('<status_current_variable>显示旧值</status_current_variable>', '') + '\n\n<StatusPlaceHolderImpl/>');
+        assert.equal(msg.extra.display_text, views.at(-1), '宿主随后用真实消息对象重绘时也要读到同一展示正文');
+        assert.equal(Object.hasOwn(structuredClone(msg.extra), 'display_text'), false);
+        return h.win.Mvu.getMvuData().stat_data.状态.金币;
+    };
+    assert.equal(await show(optimized, 'optimized', 'received'), 12);
+    assert.equal(await show(original, 'original', 'updated'), 12);
+    assert.equal(await show(optimized, 'optimized', 'updated'), 12);
+    assert.equal(await show('用户改稿' + block(4), 'optimized', 'updated'), 16);
+    msg.extra.display_text = '作者指定的展示文本';
+    await h.context.eventSource.emit('rendered', 1);
+    assert.equal(JSON.parse(JSON.stringify(msg.extra)).display_text, '作者指定的展示文本');
+    const old = { ...reply('旧优化稿' + block(9)), extra: { _acu_original_content: '旧原稿没有指令' } };
+    h.context.chat.push(old);
+    await h.context.eventSource.emit('received', 2); await h.advance(6000);
+    assert.equal(h.win.Mvu.getMvuData().stat_data.状态.金币, 16);
+    assert.deepEqual(writes, []);
+});
+
+test('正文切稿：首楼进入已优化的候选时按其原稿初始化，切稿保留已保存的进度', async () => {
+    const source = require('./synthetic-card')();
+    const opening = (gold, delta) => '<initvar>' + JSON.stringify({ 状态: { 生命: 80, 金币: gold }, 背包: [] }) +
+        '</initvar><UpdateVariable>_.add("状态.金币",' + delta + ');</UpdateVariable>';
+    const original = opening(30, 2), optimized = opening(60, 3);
+    const h = await nativeRuntime(source, ({ win, context }) => {
+        win.__MVU2SHUJUKU_YAML_LIBS__ = require('../src/vendor/mvu-yaml-libs');
+        context.event_types = { MESSAGE_SWIPED: 'swiped', MESSAGE_UPDATED: 'updated' };
+        Object.assign(context.chat[0], { mes: source.data.first_mes, swipe_id: 0, swipes: [source.data.first_mes, optimized],
+            extra: { _acu_content_replace_revisions: { 1: { originalContent: original, optimizedContent: optimized } } } });
+    }, core.convert);
+    observeHostWrites(h); await h.advance(9000);
+    const first = h.context.chat[0]; first.swipe_id = 1; first.mes = optimized;
+    await h.context.eventSource.emit('swiped', 0); await h.advance(9000);
+    assert.equal(h.win.Mvu.getMvuData().stat_data.状态.金币, 32);
+    assert.equal(await settleGold(h, 37), true);
+    first.mes = original; first.swipes[1] = original;
+    await h.context.eventSource.emit('updated', 0); await h.advance(9000);
+    assert.equal(h.win.Mvu.getMvuData().stat_data.状态.金币, 37);
+    assert.equal(first.mes, original);
+});
 
 test("旧布局：回复状态清理：单数复数完整块、多个块及多行按原 MVU 去除，块外正文保留", async () => {
     const h = await nativeRuntime(undefined, replyStatusOptions);

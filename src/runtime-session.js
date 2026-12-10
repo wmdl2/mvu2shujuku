@@ -74,7 +74,7 @@ function createRuntimeSession(readIdentity) {
         return { ...session, writeTarget: { index, canUseCrud },
             validate: () => isCurrent(session) && sourceCurrent() };
     }
-    function apiForSession(api, session) {
+    function apiForSession(api, session, onResult) {
         if (!api) return api;
         return new Proxy(api, {
             get(target, property) {
@@ -90,11 +90,13 @@ function createRuntimeSession(readIdentity) {
                         throw error;
                     }
                     const result = value.apply(target, args);
-                    if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).then(out => { assertCurrent(session); return out; });
-                    }
-                    assertCurrent(session);
-                    return result;
+                    const finish = out => {
+                        // The host may have saved the old candidate before its caller switched away.
+                        onResult?.(property, out);
+                        assertCurrent(session);
+                        return out;
+                    };
+                    return result && typeof result.then === 'function' ? Promise.resolve(result).then(finish) : finish(result);
                 };
             },
         });

@@ -7,10 +7,59 @@ function createChatTransfer() {
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     const databaseKey = key => /^TavernDB_ACU_/.test(key);
     const mvuKeys = ['stat_data', 'schema', 'display_data', 'delta_data', 'initialized_lorebooks'];
+    // The database keeps one original/optimized text pair per swipe. Its old
+    // single-original field is readable only for swipe zero.
+    function storedRevision(extra, swipe) {
+        const revisions = extra?._acu_content_replace_revisions;
+        const slot = object(revisions) && revisions[swipe];
+        return object(slot) && typeof slot.originalContent === 'string' && typeof slot.optimizedContent === 'string' ? slot : null;
+    }
+    function contentRevision(message) {
+        const extra = message?.extra;
+        if (!object(extra)) return null;
+        const swipe = Number.isInteger(message.swipe_id) && message.swipe_id >= 0 ? message.swipe_id : 0;
+        const slot = storedRevision(extra, swipe);
+        if (slot) return slot;
+        const original = extra._acu_original_content;
+        const body = String(message.mes ?? message.message ?? '');
+        if (swipe === 0 && typeof original === 'string' && original && body && body !== original)
+            return { originalContent: original, optimizedContent: body };
+        return null;
+    }
+    function commandText(message, body) {
+        const revision = contentRevision(message);
+        return revision && body === revision.optimizedContent ? revision.originalContent : body;
+    }
+    const revisionKeys = ['_acu_content_replace_revisions', '_acu_original_content', '_acu_last_optimized_at', '_acu_last_optimized_message_id'];
+    function selectContentRevision(row, swipe) {
+        const extra = row.extra, info = row.swipe_info?.[0];
+        if (object(extra)) {
+            const slot = storedRevision(extra, swipe);
+            if (slot) {
+                extra._acu_content_replace_revisions = { 0: slot };
+                if ('_acu_original_content' in extra) extra._acu_original_content = slot.originalContent;
+                if ('_acu_last_optimized_at' in extra) extra._acu_last_optimized_at = slot.updatedAt ?? 0;
+            } else {
+                delete extra._acu_content_replace_revisions;
+                // Old databases only recorded an original for the default swipe.
+                if (swipe !== 0) for (const key of revisionKeys) delete extra[key];
+            }
+        }
+        // ST can restore extra from swipe_info when it returns to this reply.
+        // The active row has the most recently switched or edited revision.
+        // TavernHelper 4.11 also stores extra fields directly on swipe_info[i].
+        for (const saved of [info?.extra, info]) {
+            if (!object(saved) || (saved === info && !revisionKeys.some(key => Object.hasOwn(saved, key)))) continue;
+            for (const key of revisionKeys) {
+                if (object(extra) && Object.hasOwn(extra, key)) saved[key] = clone(extra[key]);
+                else delete saved[key];
+            }
+        }
+    }
     function cleanObject(value, stripMvu = false) {
         const result = {};
         for (const [key, item] of Object.entries(object(value) ? value : {})) {
-            if (databaseKey(key) || key === 'mvu2shujuku_chat_transfer' || stripMvu && mvuKeys.includes(key)) continue;
+            if (databaseKey(key) || key === 'mvu2shujuku_chat_transfer' || key === 'mvu2shujuku_openings' || stripMvu && mvuKeys.includes(key)) continue;
             Object.defineProperty(result, key, { value: clone(item), enumerable: true, configurable: true, writable: true });
         }
         return result;
@@ -51,6 +100,7 @@ function createChatTransfer() {
             if (row.variables) row.variables = [clone(row.variables[swipe] || {})];
             if (Array.isArray(row.swipes)) row.swipes = [row.mes];
             if (Array.isArray(row.swipe_info)) row.swipe_info = [clone(row.swipe_info[swipe] || {})];
+            selectContentRevision(row, swipe);
             row.swipe_id = 0;
             return row;
         });
@@ -99,7 +149,7 @@ function createChatTransfer() {
             const count = Math.max(swipe + 1, Array.isArray(row.swipes) ? row.swipes.length : 1);
             const prepared = { name: row.name || character, is_user: row.is_user, is_system: row.is_system === true,
                 mes: '[迁移准备中]', send_date: row.send_date, swipe_id: swipe,
-                ...(Array.isArray(row.swipes) ? { swipes: Array(count).fill('[迁移准备中]'), swipe_info: clone(row.swipe_info || []) } : {}),
+                ...(Array.isArray(row.swipes) ? { swipes: Array(count).fill('[迁移准备中]'), swipe_info: Array.from({ length: count }, () => ({})) } : {}),
                 variables: Array.from({ length: count }, () => ({})) };
             if (database?.preserve) for (const key of Object.keys(row).filter(databaseKey)) prepared[key] = clone(row[key]);
             return prepared;
@@ -290,6 +340,6 @@ function createChatTransfer() {
             extras: (plan.extras?.matches || []).map(item => item.name), extraSkipped: plan.extras?.skipped || [] };
     }
     function sameSummary(a, b) { return JSON.stringify(summary(a)) === JSON.stringify(summary(b)); }
-    return { parse, stringify, nativeMvu, selected, databasePlan, seed, seedNative, readerCopy, finish, supportsCoverage, tableCoverage, extraCoverage, coverImportedTables, summary, sameSummary };
+    return { parse, stringify, nativeMvu, selected, contentRevision, commandText, databasePlan, seed, seedNative, readerCopy, finish, supportsCoverage, tableCoverage, extraCoverage, coverImportedTables, summary, sameSummary };
 }
 module.exports = createChatTransfer;

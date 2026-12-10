@@ -29,6 +29,45 @@ test('聊天迁移：JSONL及所选正文完整保留，其他候选只留原聊
     const legacy = tools.parse('{"user_name":"用户"}\n{"is_user":false,"mes":"旧聊天"}\n');
     assert.deepStrictEqual(legacy.header.chat_metadata, {});
 });
+test('聊天迁移：选中的数据库稿本和手改正文一起移动，切换和重开都使用新槽位', () => {
+    const sourceChat = source(), row = sourceChat.messages[1];
+    const slot = name => ({ version: 1, mode: 'rewrite', originalContent: name + '原', optimizedContent: name + '优',
+        activeVersion: 'optimized', feedback: name + '反馈', updatedAt: name === '甲' ? 100 : 200 });
+    const a = slot('甲'), b = slot('乙');
+    row.mes = '乙手改'; row.swipes = ['甲优', '乙手改'];
+    row.extra = { keep: '正文附加', _acu_content_replace_revisions: { 0: a, 1: b }, _acu_original_content: '甲原', _acu_last_optimized_at: 100 };
+    row.swipe_info[1].extra = { note: '候选附加', _acu_content_replace_revisions: { 0: a } };
+    row.swipe_info[1]._acu_content_replace_revisions = { 0: a, 1: b };
+    const before = clone(sourceChat);
+    const selected = tools.selected(sourceChat), seed = tools.seed(selected, { character: '新卡', token: 'test' });
+    assert.deepEqual(seed.messages[1].swipe_info, [{}], '临时占位楼不能带入真实稿本或作者候选数据');
+    seed.messages[1].TavernDB_ACU_IsolatedData = { test: {} };
+    const migrated = tools.parse(tools.stringify(tools.finish(selected, seed, 1, 'test'))).messages[1];
+    assert.equal(migrated.mes, '乙手改'); assert.deepEqual(migrated.swipes, ['乙手改']);
+    assert.deepEqual(migrated.extra._acu_content_replace_revisions, { 0: b });
+    assert.deepEqual(migrated.swipe_info[0].extra._acu_content_replace_revisions, { 0: b });
+    assert.deepEqual(migrated.swipe_info[0]._acu_content_replace_revisions, { 0: b });
+    assert.equal(migrated.extra._acu_original_content, '乙原'); assert.equal(migrated.extra._acu_last_optimized_at, 200);
+    assert.equal(migrated.extra.keep, '正文附加'); assert.equal(migrated.swipe_info[0].extra.note, '候选附加');
+    assert.equal(tools.commandText(migrated, migrated.mes), '乙手改'); assert.equal(tools.commandText(migrated, '乙优'), '乙原');
+    assert.deepEqual(sourceChat, before);
+});
+test('聊天迁移：旧档原稿只属于首选候选，无稿本的第二候选不会继承首选的记录', () => {
+    const input = source(), row = input.messages[1];
+    row.extra = { keep: true, _acu_original_content: '旧原', _acu_last_optimized_at: 70, _acu_last_optimized_message_id: 1 };
+    row.mes = '旧优'; row.swipe_id = 0;
+    const legacy = tools.selected(input).messages[1];
+    assert.equal(tools.contentRevision(legacy).originalContent, '旧原');
+    assert.deepEqual(legacy.extra, row.extra);
+    row.swipe_id = 1; row.mes = '未优化的第二候选';
+    row.extra._acu_content_replace_revisions = { 0: { originalContent: '甲', optimizedContent: '甲优' } };
+    row.swipe_info[1].extra = { ...row.extra, custom: 3 };
+    const unedited = tools.selected(input).messages[1];
+    assert.equal(tools.contentRevision(unedited), null); assert.deepEqual(unedited.extra, { keep: true });
+    assert.deepEqual(unedited.swipe_info[0].extra, { keep: true, custom: 3 });
+    assert.equal(tools.commandText(legacy, '旧优'), '旧原');
+    assert.equal(tools.commandText(unedited, unedited.mes), unedited.mes);
+});
 test('聊天迁移：准备聊天不执行历史命令，不沿用旧表或旧状态', () => {
     const selected = tools.selected(source());
     const seed = tools.seed(selected, { character: '新名字', token: 'new', aliases: { 旧书: '新书' } });
@@ -159,6 +198,19 @@ test('聊天迁移：只搬运宿主生成的数据载体，恢复正文、时�
     assert.deepStrictEqual(final.messages[0].extra, selected.messages[0].extra);
     assert.strictEqual(final.header.character_name, '新名字');
     assert.strictEqual(final.header.chat_metadata.mvu2shujuku_chat_transfer.stateMessage, 1);
+});
+test('聊天迁移：预置开场仅迁入所选候选，来源聊天保留其他开场的存档', () => {
+    const original = source();
+    original.messages.shift();
+    const opening = original.messages[0];
+    opening.mvu2shujuku_openings = { old: { active: '1:active', slots: { 0: { source: '0:first', stat: { 生命: 12 } } } } };
+    const selected = tools.selected(original);
+    const seed = tools.seed(selected, { character: '新名字', token: 'new' });
+    seed.messages[0].TavernDB_ACU_IsolatedData = { checkpoint: '目标聊天' };
+    const final = tools.finish(selected, seed, 0, 'new');
+    assert.strictEqual(final.messages[0].mvu2shujuku_openings, undefined);
+    assert.deepEqual(final.messages[0].swipes, [opening.mes]);
+    assert.equal(original.messages[0].mvu2shujuku_openings.old.slots[0].stat.生命, 12);
 });
 test('聊天迁移：无持久化载体、楼层/分支/身份变化时拒绝完成', () => {
     const selected = tools.selected(source()), seed = tools.seed(selected, { character: '新名字', token: 'new' });

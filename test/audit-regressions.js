@@ -23,6 +23,7 @@ function operationDocument() {
 function runtime(extra = {}) {
     let chat = 'A', avatar = 'one.png';
     const context = { getContextSafe: () => ({ chatId: chat }), currentCharacter: () => ({ avatar }),
+        chatTransferTools: core.getChatTransferFactory()(),
         autoInitChatId: () => chat, characterDisplayName: () => '同名', cardCacheKey: ch => ch.avatar,
         mvuMessageWrites: new Map(), messageUpdatesInProgress: new WeakSet(), ...extra };
     vm.createContext(context);
@@ -194,6 +195,18 @@ test('审查：CRUD await 期间切聊天后拒绝返回及下一次调用', asy
     assert.strictEqual(calls, 1);
 });
 
+test('正文切稿：首楼待提交时切回同一候选原稿仍有效，手改或换候选使提交失效', () => {
+    const first = { mes: '优化稿', swipe_id: 0, extra: { _acu_content_replace_revisions: {
+        0: { originalContent: '原稿', optimizedContent: '优化稿' },
+    } } };
+    const r = runtime({ getContextSafe: () => ({ chat: [first] }) });
+    const session = r.context.captureRuntimeSession();
+    r.context.guardGreetingSource(session, { first, swipe: 0, text: '优化稿', commandText: '原稿' });
+    assert.equal(session.validate(), true);
+    first.mes = '原稿'; assert.equal(session.validate(), true);
+    first.mes = '用户手改'; assert.equal(session.validate(), false);
+    first.mes = '原稿'; first.swipe_id = 1; assert.equal(session.validate(), false);
+});
 test('消息来源：更新周期 await 期间删楼、编辑或换 swipe，不得排入旧快照', async () => {
     for (const mutation of ['delete', 'edit', 'swipe']) {
         let release;

@@ -302,6 +302,8 @@ node test/sp-version-browser.js
 
 ## 状态迁移验证
 
+数据库 2.1.3 普通聊天的正文切稿与跨卡复制使用 `node test/real-host.js --only=content-revisions`。该场景从真实迁移面板复制所选候选，并检查两份正文、状态栏 iframe、数据库物理回放和来源 JSONL。 [运行条件与验收值](validation/2026-12-10-content-revisions.md)
+
 聊天复制相关回归：`node test/run-tests.js --grep 聊天迁移`；真实宿主使用 `MVU_HOST_SCENARIO_FILE=test/chat-transfer-host-case.js node test/real-host.js --only=chat-transfer`。夹具创建两条状态不同的源聊天，再用名称不同、增加字段的新卡经真实保存按钮迁移，核对所选分支、源文件不变和新聊天重开状态。`MVU_CHAT_TRANSFER_NATIVE_SOURCE=1` 额外覆盖无须打开来源的普通 MVU 文件路径；复用本批已经生成的来源夹具可用 `MVU_CHAT_TRANSFER_RESUME_SOURCE=1`，不得跨未核对的版本复用。详见[验收记录](validation/2026-11-15-chat-transfer.md)。
 
 公开回归：`node test/run-tests.js --grep 状态存档`；真实宿主：`node test/real-host.js --only=state-transfer`。启动前运行 `node -e "require('./test/state-transfer-host').preflight()"`，冻结源码／根构建。验收实际按钮与预览、全聊天 JSONL 备份、四向迁移、额外表在普通目标匹配、隐藏值、小数、跨布局和重载持久化，并核对取消／过期预览不写入。

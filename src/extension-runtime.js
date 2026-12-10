@@ -184,8 +184,8 @@ function installExtensionRuntime(window) {
     function isRuntimeSessionCurrent(session) { return runtimeSessions.isCurrent(session); }
     function runtimeScopedChatKey(chatKey) { return runtimeSessions.scopedChatKey(chatKey); }
     function assertRuntimeSession(session) { return runtimeSessions.assertCurrent(session); }
-    function runtimeApiForSession(api, session) {
-        return runtimeSessions.apiForSession(window.__MVU2SHUJUKU_DATABASE_WRITE_API_FACTORY__(api), session);
+    function runtimeApiForSession(api, session, onResult) {
+        return runtimeSessions.apiForSession(window.__MVU2SHUJUKU_DATABASE_WRITE_API_FACTORY__(api), session, onResult);
     }
     let runtimeWindows = null;
     let windowMvuLoadSyncPending = false;
@@ -640,9 +640,10 @@ function installExtensionRuntime(window) {
                         if (core && typeof core.statDataFromTables === 'function') {
                             const baseAll = core.statDataFromTables(activeLayout, baseTemplate);
                             const source = activeGreetingSourceSnapshot();
-                            if (source) guardGreetingSource(session, source);
-                            const opening = await computeActiveGreetingSnapshot(baseAll, source,
-                                { deferSchema: !!(readCardApiMetadata().schemaKeys || []).length });
+                            const initialize = source && (!source.multi || getContextSafe().chat.length === 1);
+                            if (initialize) guardGreetingSource(session, source);
+                            const opening = initialize ? await computeActiveGreetingSnapshot(baseAll, source,
+                                { deferSchema: !!(readCardApiMetadata().schemaKeys || []).length }) : null;
                             if (!isRuntimeSessionCurrent(session)) return;
                             if (opening) {
                                 const finalStat = opening.finalWrap && opening.finalWrap.stat_data
@@ -767,6 +768,59 @@ function installExtensionRuntime(window) {
         } catch (e) { return false; }
     }
 
+    const receivedFirstReplies = new WeakSet();
+    const chatTransferTools = window.MVU2SHUJUKU_CORE.getChatTransferFactory()();
+    function isPresetOpening(message, index) {
+        if (index !== 0 || !message || message.is_user || message.is_system) return false;
+        const selected = message.swipe_info?.[message.swipe_id || 0] || message;
+        return !receivedFirstReplies.has(selected) && !selected.gen_started && !selected.gen_finished && !message.gen_started && !message.gen_finished;
+    }
+
+    function withReplyPlaceholder(text, message, index, needed) {
+        if (isPresetOpening(message, index) || text.includes('<StatusPlaceHolderImpl/>') ||
+            !(needed ?? detectPlaceholderFor(currentCharacter()))) return text;
+        return text + '\n\n<StatusPlaceHolderImpl/>';
+    }
+
+    const revisionDisplays = new WeakMap(), revisionRenderMarks = new WeakMap();
+    function readRevisionDisplay() {
+        const d = revisionDisplays.get(this);
+        return d && d.msg.extra === this && d.msg.mes === d.body && d.msg.swipe_id === d.swipe && chatTransferTools.contentRevision(d.msg) ? d.view : undefined;
+    }
+    function setAuthorDisplay(value) {
+        revisionDisplays.delete(this);
+        Object.defineProperty(this, 'display_text', { value, writable: true, configurable: true, enumerable: true });
+    }
+    function renderRevisionStatus(context, id) {
+        const msg = context.chat?.[id];
+        if (!msg || msg.is_user || msg.is_system || !chatTransferTools.contentRevision(msg) || typeof msg.mes !== 'string') return;
+        const extra = msg.extra, body = msg.mes;
+        const own = Object.getOwnPropertyDescriptor(extra, 'display_text');
+        if (own && own.get !== readRevisionDisplay) return;
+        const view = withReplyPlaceholder(stripReplyStatusBlocks(body), msg, id);
+        if (view === body) {
+            if (own) { delete extra.display_text; revisionDisplays.delete(extra); }
+            return;
+        }
+        // ST and EJS reformat the live message again after render listeners.
+        // Share ST's display override for those redraws. JSONL, structuredClone
+        // and the database's spread copy all omit this non-enumerable property.
+        if (own || Object.isExtensible(extra)) {
+            if (!own) Object.defineProperty(extra, 'display_text', { get: readRevisionDisplay, set: setAuthorDisplay, configurable: true });
+            revisionDisplays.set(extra, { msg, body, swipe: msg.swipe_id, view });
+        }
+        if (typeof context.updateMessageBlock !== 'function') return;
+        const element = hostDocument.querySelector('#chat .mes[mesid="' + id + '"] .mes_text');
+        if (!element) return;
+        const last = revisionRenderMarks.get(element);
+        if (last?.msg === msg && last.view === view && last.child === element.firstChild) return;
+        // Let ST apply the card's normal display regex, Markdown and sanitizer.
+        // Its updateMessageBlock accepts a temporary display copy and never saves it.
+        context.updateMessageBlock(id, { ...msg, mes: view, extra: { ...msg.extra, display_text: view } });
+        revisionRenderMarks.set(element, { msg, view, child: element.firstChild });
+        return true;
+    }
+
     // 扩展本体复刻 MVU 的占位符维护：AI 回复后若缺少占位符则追加，前端注入正则才能命中每条消息
     let lastPlaceholderMsgKey = '';
     let lastPlaceholderAt = 0;
@@ -782,9 +836,17 @@ function installExtensionRuntime(window) {
         return null;
     }
     const statusMessageWrites = new WeakSet();
+    function preparingChatTransfer(context) {
+        const marker = (context?.chatMetadata || context?.chat_metadata)?.mvu2shujuku_chat_transfer;
+        return marker?.status === 'preparing' && !!marker.token;
+    }
     async function saveRuntimeMessage(context, msg, messageId, text, next, session) {
-        if (!isRuntimeSessionCurrent(session) || context.chat[messageId] !== msg ||
+        if (preparingChatTransfer(context) || !isRuntimeSessionCurrent(session) || context.chat[messageId] !== msg ||
             String(msg.mes != null ? msg.mes : (msg.message || '')) !== text || statusMessageWrites.has(msg)) return false;
+        if (chatTransferTools.contentRevision(msg)) {
+            renderRevisionStatus(context, messageId);
+            return false;
+        }
         statusMessageWrites.add(msg);
         try {
             const setter = findSetChatMessages();
@@ -882,14 +944,14 @@ function installExtensionRuntime(window) {
         job.running = true;
         try {
             const ctx = getContextSafe(), msg = ctx && ctx.chat && ctx.chat[job.messageId];
+            if (msg === job.msg && chatTransferTools.contentRevision(msg)) { retire(); return; }
             const currentText = msg && String(msg.mes != null ? msg.mes : (msg.message || ''));
             if (!isRuntimeSessionCurrent(job.session) || msg !== job.msg ||
                 Number(msg.swipe_id || 0) !== job.swipe || (currentText !== job.text && currentText !== job.attemptedText)) {
                 retire(); return;
             }
             if (ctx.generating === true || ctx.isStreaming === true) { repeat = true; return; }
-            let next = stripReplyStatusBlocks(job.next);
-            if (detectPlaceholderFor(currentCharacter()) && !next.includes('<StatusPlaceHolderImpl/>')) next += '\n\n<StatusPlaceHolderImpl/>';
+            const next = withReplyPlaceholder(stripReplyStatusBlocks(job.next), msg, job.messageId);
             // 助手可能先改内存再在刷新/保存阶段报错；这种情况下仍提交相同正文，
             // 不将自己的改写视为用户编辑，也不重新执行变量命令。
             const unchanged = next === currentText && job.attemptedText == null;
@@ -909,7 +971,7 @@ function installExtensionRuntime(window) {
     }
     function scheduleMvuMessageWrite(msg, messageId, text, next, swipe, onSaved) {
         if (typeof next !== 'string') { dbgWarn('[MVU正文] message_content 必须是字符串，保留原正文。'); return; }
-        if (next === text) return;
+        if (next === text || chatTransferTools.contentRevision(msg)) return;
         const ctx = getContextSafe();
         if (!ctx || ctx.chat[messageId] !== msg || Number(msg.swipe_id || 0) !== swipe ||
             String(msg.mes != null ? msg.mes : (msg.message || '')) !== text) return;
@@ -947,6 +1009,7 @@ function installExtensionRuntime(window) {
         job.running = true;
         try {
             const context = getContextSafe(), msg = context && context.chat && context.chat[job.messageId];
+            if (msg === job.msg && chatTransferTools.contentRevision(msg)) { retire(); return; }
             if (!isRuntimeSessionCurrent(job.session) || !isConvertedMvuCard(currentCharacter()) || msg !== job.msg ||
                 Number(msg.swipe_id || 0) !== job.swipe || msg.is_user || msg.is_system ||
                 msg.role === 'user' || msg.role === 'system' || String(msg.name || '') === 'System') { retire(); return; }
@@ -954,7 +1017,7 @@ function installExtensionRuntime(window) {
             const text = String(msg.mes != null ? msg.mes : (msg.message || ''));
             let next = stripReplyStatusBlocks(text);
             if (next === text) { retire(); return; }
-            if (detectPlaceholderFor(currentCharacter()) && !next.includes('<StatusPlaceHolderImpl/>')) next += '\n\n<StatusPlaceHolderImpl/>';
+            next = withReplyPlaceholder(next, msg, job.messageId);
             if (await saveRuntimeMessage(context, msg, job.messageId, text, next, job.session)) retire();
             else repeat = true;
         } catch (e) { dbgWarn('[状态显示] 回复清理失败:', e); repeat = true; }
@@ -980,7 +1043,7 @@ function installExtensionRuntime(window) {
         if (!activePlaceholderNeeded || !hasConvertedRuntime()) return;
         try {
             const context = getContextSafe();
-            if (!context || !Array.isArray(context.chat) || !context.chat.length) {
+            if (!context || !Array.isArray(context.chat) || !context.chat.length || preparingChatTransfer(context)) {
                 return;
             }
             // 生成/流式过程中不追加，避免每次流更新都把占位符覆盖后再补（反复注入）；
@@ -1001,13 +1064,18 @@ function installExtensionRuntime(window) {
             if (!msg) return;
             if (msg.is_user || String(msg.name || '') === 'System') return;
             const text = String(msg.mes != null ? msg.mes : (msg.message || ''));
-            if (text.indexOf('<StatusPlaceHolderImpl/>') !== -1) return;
-            const session = captureRuntimeSession();
-            const messageId = msg.message_id != null ? msg.message_id : (context.chat.length - 1);
+            const messageId = context.chat.length - 1;
+            if (chatTransferTools.contentRevision(msg)) {
+                renderRevisionStatus(context, messageId);
+                return;
+            }
+            const next = withReplyPlaceholder(text, msg, messageId, activePlaceholderNeeded);
+            if (next === text) return;
+            const swipe = msg.swipe_id;
+            const session = captureRuntimeSession(() => context.chat[messageId] === msg && msg.swipe_id === swipe);
             const msgKey = session.key + ':' + messageId + ':' + text.length;
             const now = Date.now();
             if (msgKey === lastPlaceholderMsgKey && now - lastPlaceholderAt < 5000) return;
-            const next = text + '\n\n<StatusPlaceHolderImpl/>';
             if (!await saveRuntimeMessage(context, msg, messageId, text, next, session)) return;
             lastPlaceholderMsgKey = msgKey;
             lastPlaceholderAt = now;
@@ -1089,6 +1157,7 @@ function installExtensionRuntime(window) {
     // 若只在写完后设指纹，2s 轮询会在途中重复提交，使旧回调失效并形成
     // manual_crud → persist → v2-replay 循环。pendingFp 是在途去重，appliedFp 是已落定去重。
     const greetingInitStateByChat = Object.create(null);
+    let committingGreeting = null;
     function greetingInitState(chatKey) {
         const key = runtimeScopedChatKey(chatKey);
         if (!greetingInitStateByChat[key]) {
@@ -1140,50 +1209,94 @@ function installExtensionRuntime(window) {
         if (!first || first.is_user) return null;
         const hasSchema = !!(readCardApiMetadata().schemaKeys || []).length;
         const text = String(first.mes != null ? first.mes : (first.message || ''));
+        const commandText = chatTransferTools.commandText(first, text);
         let swipeId = '';
         try { swipeId = String(first.swipe_id == null ? 0 : first.swipe_id); } catch (e) {}
+        const multi = Array.isArray(first.swipes) && first.swipes.length > 1 && isPresetOpening(first, 0);
         const hit = greetingSourceSnapCache;
-        if (hit && hit.first === first && hit.text === text && hit.swipeId === swipeId && hit.hasSchema === hasSchema) return hit.snap;
-        const m = text.match(/<initvar>\s*\n?([\s\S]*?)\n?\s*<\/initvar>/i);
-        const updateSource = messageUpdateBlocks(text);
-        if (!m && !updateSource && !hasSchema) {
+        if (hit && hit.first === first && hit.text === text && hit.commandText === commandText && hit.swipeId === swipeId && hit.hasSchema === hasSchema && hit.multi === multi) return hit.snap;
+        const m = commandText.match(/<initvar>\s*\n?([\s\S]*?)\n?\s*<\/initvar>/i);
+        const updateSource = messageUpdateBlocks(commandText);
+        if (!m && !updateSource && !hasSchema && !multi) {
             // 无初始化任务的首楼也缓存；Schema 元数据晚到时须重新检查。
-            greetingSourceSnapCache = { first, text, swipeId, hasSchema, snap: null };
+            greetingSourceSnapCache = { first, text, commandText, swipeId, hasSchema, multi, snap: null };
             return null;
         }
-        const schemaOnly = !m && !updateSource;
+        const schemaOnly = !m && !updateSource && hasSchema;
         const sourceText = (m ? String(m[1]) : (schemaOnly ? 'worldbook-schema-init' : 'no-initvar')) + '\n' + String(updateSource || '');
         const core = window.MVU2SHUJUKU_CORE;
         const sourceFp = core && typeof core.stableHash === 'function' ? core.stableHash(sourceText) : sourceText;
-        const snap = { first, text, m, updateSource, schemaOnly, swipe: Number(first.swipe_id || 0), sourceFp: String(sourceFp || '') };
-        greetingSourceSnapCache = { first, text, swipeId, hasSchema, snap };
+        const snap = { first, text, commandText, m, updateSource, schemaOnly, multi, swipe: Number(swipeId),
+            sourceFp: multi ? swipeId + ':' + sourceFp : String(sourceFp || '') };
+        greetingSourceSnapCache = { first, text, commandText, swipeId, hasSchema, multi, snap };
         return snap;
     }
     function guardGreetingSource(session, source) {
         const previous = session.validate;
+        const view = source.multi ? captureVariableView() : null;
         session.validate = () => {
             const ctx = getContextSafe(), msg = ctx && ctx.chat && ctx.chat[0];
-            return (!previous || previous()) && msg === source.first && Number(msg.swipe_id || 0) === source.swipe &&
-                String(msg.mes != null ? msg.mes : (msg.message || '')) === source.text;
+            return (!previous || previous()) && (!view || (ctx.chat.length === 1 && view === captureVariableView())) &&
+                msg === source.first && Number(msg.swipe_id || 0) === source.swipe &&
+                chatTransferTools.commandText(msg, String(msg.mes ?? msg.message ?? '')) === (source.commandText ?? source.text);
+        };
+    }
+    function greetingArchiveScope(first) {
+        const api = getAcuApi();
+        if (typeof api?.getTableHistoryContext === 'function') {
+            const context = api.getTableHistoryContext();
+            return context?.version === 1 && typeof context.isolationKey === 'string' ? context.isolationKey : null;
+        }
+        const tags = Object.keys(first.TavernDB_ACU_IsolatedData || {});
+        return tags.length === 1 ? tags[0] : null;
+    }
+    function greetingTemplateVariables() {
+        const card = currentCharacter(), book = charWorldBook(card);
+        const entry = book?.entries?.find(e => Array.isArray(e.keys) && e.keys.includes(DB_TEMPLATE_KEY));
+        const template = cachedTemplateForCurrentCard();
+        if (!template) return null;
+        const resolved = mvu2shujukuResolveTemplateMacros(template, entry?.content || JSON.stringify(template));
+        if (!resolved?.ok) return null;
+        return nativeStatStorage.merge(window.MVU2SHUJUKU_CORE.statDataFromTables(activeLayout, resolved.template), 0);
+    }
+
+    // The live tables belong to the outgoing greeting until the switch commits.
+    // Park only its database state. Native script variables already follow the selected swipe.
+    function stageGreetingSwitch(change, database) {
+        const { first, scope, from, to } = change;
+        if (scope === null || !/^\d+:/.test(from) || from === to) return null;
+        const before = first.mvu2shujuku_openings;
+        const scopeKey = JSON.stringify(scope);
+        const slots = { ...before?.[scopeKey]?.slots };
+        const fromSlot = from.split(':', 1)[0], toSlot = to.split(':', 1)[0];
+        delete slots[toSlot];
+        if (fromSlot !== toSlot) slots[fromSlot] = { source: from, stat: database };
+        const after = { ...before, [scopeKey]: { active: to, slots } };
+        first.mvu2shujuku_openings = after;
+        return () => {
+            if (first.mvu2shujuku_openings !== after) return;
+            if (before === undefined) delete first.mvu2shujuku_openings;
+            else first.mvu2shujuku_openings = before;
         };
     }
     async function computeActiveGreetingSnapshot(baseAll, sourceSnapshot, options = {}) {
         const source = sourceSnapshot || activeGreetingSourceSnapshot();
         if (!source) return null;
-        const { first, text, m, updateSource, sourceFp } = source;
+        const { first, text, commandText = text, m, updateSource, sourceFp } = source;
         const ctx = getContextSafe();
         const core = window.MVU2SHUJUKU_CORE;
         if (!core || (m && typeof core.parseInitVar !== 'function')) return null;
-        const currentAll = baseAll && typeof baseAll === 'object'
-            ? baseAll
-            : (window.getAllVariables ? window.getAllVariables() : { stat_data: {}, display_data: {}, delta_data: {} });
+        const currentAll = baseAll || (source.multi ? greetingTemplateVariables()
+            : (window.getAllVariables ? window.getAllVariables() : { stat_data: {}, display_data: {}, delta_data: {} }));
+        if (!currentAll) return null;
         let parsed = m ? core.parseInitVar(m[1]) : JSON.parse(JSON.stringify(currentAll.stat_data || {}));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
         if (m && typeof core.analyzeMvuInitMetadata === 'function') {
             parsed = core.analyzeMvuInitMetadata(parsed).data;
         }
         const macroSource = m ? String(m[1]) : '';
-        const macroKey = autoInitChatId() + '|' + (typeof core.stableHash === 'function' ? core.stableHash(macroSource) : macroSource);
+        const macroChat = source.multi ? JSON.stringify([runtimeScopedChatKey(autoInitChatId()), source.swipe]) : autoInitChatId();
+        const macroKey = macroChat + '|' + (typeof core.stableHash === 'function' ? core.stableHash(macroSource) : macroSource);
         if (m && greetingMacroCache[macroKey]) {
             parsed = JSON.parse(JSON.stringify(greetingMacroCache[macroKey]));
         } else if (/<(?:USER|BOT|CHAR|CHARIFNOTGROUP|GROUP)>/i.test(macroSource) || /\{\{[\s\S]*?\}\}/.test(macroSource)) {
@@ -1207,8 +1320,8 @@ function installExtensionRuntime(window) {
         };
         let messageContent = text;
         if (updateSource) {
-            finalWrap = await runMvuUpdateCycle(text, finalWrap);
-            const updateContext = { variables: finalWrap, message_content: text };
+            finalWrap = await runMvuUpdateCycle(commandText, finalWrap);
+            const updateContext = { variables: finalWrap, message_content: commandText };
             await emitMvuEvent('mag_before_message_update', updateContext);
             finalWrap = updateContext.variables || finalWrap;
             messageContent = updateContext.message_content;
@@ -1221,101 +1334,103 @@ function installExtensionRuntime(window) {
         }
         return { first, text, messageContent, swipe: source.swipe, hasInitvar: !!m,
             schemaDeferred: !!((m || source.schemaOnly) && !updateSource && options.deferSchema),
-            updateSource, sourceFp, fp, baseStat: currentAll.stat_data || {}, finalWrap };
+            updateSource, sourceFp, fp: source.multi ? sourceFp : fp, baseStat: currentAll.stat_data || {}, finalWrap };
     }
 
     async function applyActiveGreetingInitvar() {
         const session = captureRuntimeSession();
-        let activePendingState = null;
-        let activePendingFp = '';
+        const chatKey = autoInitChatId();
+        const greetingState = greetingInitState(chatKey);
+        let request;
+        let queued = false;
+        const release = () => {
+            if (!request || greetingState.pendingRequest !== request) return;
+            greetingState.pendingRequest = null;
+            greetingState.pendingFp = greetingState.pendingSourceFp = '';
+            greetingState.pendingAt = 0;
+        };
         try {
-            const chatKey = autoInitChatId();
-            const greetingState = greetingInitState(chatKey);
             if (!greetingState.ready) return;
-            // 轮询只负责发现首楼来源是否变化。必须在 runMvuUpdateCycle /
-            // mag_before_message_update 之前去重；否则即使最终快照指纹相同，
-            // 每 2 秒仍会执行卡脚本并保存聊天，恰好会打断 SP 的自动填表窗口。
-            const sourceSnapshot = activeGreetingSourceSnapshot();
-            if (!sourceSnapshot || mvuMessageWrites.has(sourceSnapshot.first)) return;
-            const sourceFp = sourceSnapshot.sourceFp;
-            if (sourceFp && sourceFp === greetingState.appliedSourceFp) return;
-            if (sourceFp && sourceFp === greetingState.pendingSourceFp && Date.now() - greetingState.pendingAt < 60000) return;
+            const source = activeGreetingSourceSnapshot();
+            if (!source || mvuMessageWrites.has(source.first) ||
+                (source.multi && (getContextSafe().chat.length !== 1 || committingGreeting?.first === source.first))) return;
+            const sourceFp = source.sourceFp;
+            const scope = source.multi ? greetingArchiveScope(source.first) : null;
+            if (source.multi && scope === null && typeof getAcuApi()?.getTableHistoryContext === 'function') return;
+            const stored = scope === null ? null : source.first.mvu2shujuku_openings?.[JSON.stringify(scope)];
+            const archive = typeof stored?.active === 'string' ? stored : null;
+            if (source.multi && greetingState.scope !== undefined && greetingState.scope !== scope) {
+                greetingState.baselineNext = true;
+                greetingState.appliedSourceFp = greetingState.appliedFp = '';
+            }
+            if (source.multi) greetingState.scope = scope;
+            const archiveSwitched = archive && Number(archive.active.split(':', 1)[0]) !== source.swipe;
+            if (sourceFp === greetingState.appliedSourceFp && !archiveSwitched) return;
+            if (sourceFp === greetingState.pendingSourceFp && Date.now() - greetingState.pendingAt < 60000 &&
+                (!greetingState.pendingRequest || isRuntimeSessionCurrent(greetingState.pendingRequest))) return;
+            guardGreetingSource(session, source);
+            request = session;
+            greetingState.pendingRequest = request;
             greetingState.pendingSourceFp = sourceFp;
             greetingState.pendingAt = Date.now();
-            activePendingState = greetingState;
-            guardGreetingSource(session, sourceSnapshot);
-            const prepared = await computeActiveGreetingSnapshot(undefined, sourceSnapshot,
-                { deferSchema: !!(greetingState.baselineNext && sourceSnapshot.schemaOnly) });
-            if (!isRuntimeSessionCurrent(session)) {
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
-                return;
-            }
-            if (!prepared) {
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
-                return;
-            }
-            const fp = prepared.fp;
             if (greetingState.baselineNext) {
                 greetingState.baselineNext = false;
-                greetingState.appliedFp = fp;
-                greetingState.appliedSourceFp = sourceFp;
-                greetingState.pendingFp = '';
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
-                dbg('[开场分支] 已有 checkpoint，仅建立当前分支指纹基线，不重写存档。');
-                return;
+                // Existing chats start with the selected candidate's committed tables.
+                // A saved owner from another slot identifies an interrupted switch.
+                if (!archiveSwitched) {
+                    greetingState.appliedFp = 'stored|' + sourceFp;
+                    greetingState.appliedSourceFp = sourceFp;
+                    return;
+                }
             }
-            if (fp && fp === greetingState.appliedFp) {
+
+            let previousSource = greetingState.appliedSourceFp;
+            if (archive && archive.active.split(':', 1)[0] !== previousSource?.split(':', 1)[0]) previousSource = archive.active;
+            const saved = archive?.slots?.[source.swipe];
+            const restoring = saved?.source === sourceFp && saved.stat && typeof saved.stat === 'object' && !Array.isArray(saved.stat);
+            const prepared = restoring
+                ? { ...source, fp: sourceFp, finalWrap: nativeStatStorage.merge({ stat_data: saved.stat }, 0) }
+                : await computeActiveGreetingSnapshot(undefined, source);
+            if (!prepared || greetingState.pendingRequest !== request || !isRuntimeSessionCurrent(session)) return;
+            const fp = prepared.fp;
+            if (fp && fp === greetingState.appliedFp && !archiveSwitched) {
                 greetingState.appliedSourceFp = sourceFp;
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
                 return;
             }
             greetingState.pendingFp = fp;
-            activePendingFp = fp;
-            const finalStat = (prepared.finalWrap && prepared.finalWrap.stat_data) || prepared.baseStat;
-            if (sourceSnapshot.schemaOnly && !prepared.schemaDeferred &&
+            const finalStat = prepared.finalWrap?.stat_data || prepared.baseStat;
+            if (!previousSource && source.schemaOnly && !prepared.schemaDeferred &&
                 canonicalJsonForSync(finalStat) === canonicalJsonForSync(prepared.baseStat)) {
-                // 无变化的延后 Schema 初始化不需要落库；旧快照排队后会覆盖期间的新记录。
                 greetingState.schemaInitialized = true;
                 greetingState.appliedFp = fp;
                 greetingState.appliedSourceFp = sourceFp;
-                greetingState.pendingFp = '';
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
-                dbg('[开场分支] Schema 未改变初始状态，初始化已完成，不重写数据库。');
                 return;
             }
-            // The opening evaluator already ran the author's Schema/update cycle.
-            // Persist its complete result, as MVU does after initialization, rather
-            // than applying non-idempotent transforms again in the write adapter.
+            if (source.multi) {
+                session.greetingSwitch = { first: source.first, scope, from: previousSource, to: sourceFp };
+                const checkSource = session.validate;
+                session.validate = () => checkSource() && greetingArchiveScope(source.first) === scope;
+            }
             if (!prepared.schemaDeferred) {
                 session.rawAuthorWrite = true;
                 session.schemaProof = currentCardApi && currentCardApi.proofOf(finalStat);
             }
-            dbg('[开场分支] 按当前分支注入' + (prepared.hasInitvar ? ' <initvar>' : '') + (prepared.updateSource ? ' <UpdateVariable/JSONPatch>' : '') + '（swipe=' + String(prepared.first.swipe_id == null ? 0 : prepared.first.swipe_id) + '，顶层组 ' + Object.keys(finalStat).join('、') + '）。');
-            scheduleWindowStatOverlay(finalStat, (ok) => {
-                if (greetingState.pendingFp !== fp) return;
-                greetingState.pendingFp = '';
-                greetingState.pendingSourceFp = '';
-                greetingState.pendingAt = 0;
-                if (ok) {
+            queued = true;
+            scheduleWindowStatOverlay(finalStat, ok => {
+                try {
+                    if (!ok || greetingState.pendingRequest !== request || !isRuntimeSessionCurrent(session)) return;
+                    if (session.greetingSwitch && !session.greetingSwitch.completed) return;
                     greetingState.schemaInitialized = !!(readCardApiMetadata().schemaKeys || []).length;
                     greetingState.appliedFp = fp;
                     greetingState.appliedSourceFp = sourceFp;
-                    scheduleGreetingMessageWrite(prepared, greetingState);
-                }
-                else dbgWarn(' 开场分支初始化/更新块注入未落定（写入被丢弃或失败），保留指纹待轮询重试。');
+                    if (!restoring) scheduleGreetingMessageWrite(prepared, greetingState);
+                } finally { release(); }
             }, false, true, chatKey, session);
         } catch (e) {
-            if (activePendingState && activePendingState.pendingFp === activePendingFp) {
-                activePendingState.pendingFp = '';
-                activePendingState.pendingSourceFp = '';
-                activePendingState.pendingAt = 0;
-            }
+            queued = false;
             dbgWarn(' 开场分支初始化/更新块注入失败:', e);
+        } finally {
+            if (!queued) release();
         }
     }
 
@@ -1358,7 +1473,7 @@ function installExtensionRuntime(window) {
     const messageUpdateFpCache = new WeakMap();
     let messageUpdateObjectSeq = 0;
     function messageUpdateFingerprint(message, index) {
-        const text = String(message && (message.mes != null ? message.mes : message.message) || '');
+        const text = chatTransferTools.commandText(message, String(message?.mes ?? message?.message ?? ''));
         const swipe = String(message && message.swipe_id == null ? 0 : message.swipe_id);
         let cached = null;
         try { cached = messageUpdateFpCache.get(message); } catch (e) {}
@@ -1419,7 +1534,7 @@ function installExtensionRuntime(window) {
                 }));
                 messageSession.messageUpdate = true;
                 messageSession.businessEventEmitted = true;
-                const text = String(message.mes != null ? message.mes : (message.message || ''));
+                const text = chatTransferTools.commandText(message, String(message.mes ?? message.message ?? ''));
                 st.pending.add(fp);
                 messageUpdatesInProgress.add(message);
                 const swipe = Number(message.swipe_id || 0);
@@ -1508,6 +1623,12 @@ function installExtensionRuntime(window) {
         if (!indices.length) indices.push(ejsEvalBridge.selectMessage().index);
         return [...new Set(indices)].filter(index => Number.isInteger(index) && index >= 0 && index < chat.length);
     }
+    function prepareRenderedChatVariables(messageId, wholeChat = false) {
+        if (!hasConvertedRuntime()) return;
+        const context = getContextSafe();
+        for (const id of renderedHistoryMessageIndices(messageId)) renderRevisionStatus(context, id);
+        return prepareFrontendChatVariables(messageId, wholeChat);
+    }
     async function prepareFrontendChatVariables(messageId, wholeChat = false) {
         if (!isConvertedMvuCard(currentCharacter())) return;
         const session = captureRuntimeSession();
@@ -1576,11 +1697,25 @@ function installExtensionRuntime(window) {
                                     }
                                 }
                             }
-                            return prepareFrontendChatVariables(undefined, true);
+                            return prepareRenderedChatVariables(undefined, true);
                         }
-                            : event === et.MORE_MESSAGES_LOADED ? () => prepareFrontendChatVariables()
-                                : messageId => prepareFrontendChatVariables(messageId));
+                            : event === et.MESSAGE_UPDATED ? messageId => {
+                                // ST's translation listener treats display_text as a saved translation during edits.
+                                const extra = getContextSafe().chat?.[messageId]?.extra;
+                                if (extra && Object.getOwnPropertyDescriptor(extra, 'display_text')?.get === readRevisionDisplay) {
+                                    delete extra.display_text; revisionDisplays.delete(extra);
+                                }
+                                return prepareFrontendChatVariables(messageId);
+                            } : event === et.MORE_MESSAGES_LOADED ? () => prepareRenderedChatVariables()
+                                : messageId => prepareRenderedChatVariables(messageId));
                 }
+                if (et.MESSAGE_UPDATED && typeof es.makeLast === 'function') es.makeLast(et.MESSAGE_UPDATED, async messageId => {
+                    if (!hasConvertedRuntime()) return;
+                    const id = Number(messageId);
+                    if (renderRevisionStatus(getContextSafe(), id) && et.CHARACTER_MESSAGE_RENDERED) {
+                        await es.emit(et.CHARACTER_MESSAGE_RENDERED, id);
+                    }
+                });
                 if (et.CHAT_CREATED) es.on(et.CHAT_CREATED, async () => {
                     if (!hasConvertedRuntime()) return;
                     // A database seed is already a checkpoint by the time ST emits
@@ -1637,8 +1772,12 @@ function installExtensionRuntime(window) {
                     const p = hostDocument.getElementById(PANEL_ID);
                     if (p) populateMergeSource(p);
                 });
-                es.on(et.MESSAGE_RECEIVED, messageId => {
+                es.on(et.MESSAGE_RECEIVED, (messageId, type) => {
                     if (!hasConvertedRuntime()) return;
+                    if (messageId === 0 && typeof type === 'string' && type && type !== 'first_message') {
+                        const msg = getContextSafe().chat?.[0];
+                        if (msg) receivedFirstReplies.add(msg.swipe_info?.[msg.swipe_id || 0] || msg);
+                    }
                     captureVariableView();
                     scheduleReplyStatusCleanup(messageId);
                     scheduleConvertedWork(autoInitDatabase, 600);
@@ -2637,9 +2776,16 @@ function installExtensionRuntime(window) {
         const sourceSession = originSession || captureRuntimeSession();
         const requestedSession = explicitInitialization ? sourceSession : bindWriteTarget(sourceSession);
         const pendingSource = pendingStatWriteSession;
-        const writeSession = pendingSource && pendingSource !== requestedSession && isRuntimeSessionCurrent(pendingSource) && pendingSource.messageUpdate
-            ? { ...requestedSession, messageUpdate: true,
-                validate: () => isRuntimeSessionCurrent(requestedSession) && isRuntimeSessionCurrent(pendingSource) } : requestedSession;
+        let writeSession = requestedSession;
+        if (pendingSource && pendingSource !== requestedSession && isRuntimeSessionCurrent(pendingSource)) {
+            const queuedGreeting = statWriteTimer != null && !requestedSession.greetingSwitch && pendingSource.greetingSwitch;
+            if (pendingSource.messageUpdate || queuedGreeting) writeSession = {
+                ...requestedSession,
+                ...(pendingSource.messageUpdate ? { messageUpdate: true } : {}),
+                ...(queuedGreeting ? { greetingSwitch: queuedGreeting } : {}),
+                validate: () => isRuntimeSessionCurrent(requestedSession) && isRuntimeSessionCurrent(pendingSource),
+            };
+        }
         if (typeof originChatKey === 'string' && originChatKey) {
             writeChatKey = originChatKey;
         } else {
@@ -2707,6 +2853,8 @@ function installExtensionRuntime(window) {
             // 是否已安排重试（重试会携带同一回调，最终落定时才通知调用方）。
             let settledOk = false;
             let nativeWrite = null;
+            let undoGreetingSwitch = null;
+            let greetingSaved = false;
             let retryScheduled = false;
             let writeUnsettled = false;
             try {
@@ -2718,7 +2866,9 @@ function installExtensionRuntime(window) {
                     dbgWarn(' Mvu 合并写库被跳过：聊天已切换（' + writeChatKey + ' → ' + nowChatKey + '），丢弃待写快照。');
                     return;
                 }
-                const api = runtimeApiForSession(getAcuApi(), writeSession);
+                const api = runtimeApiForSession(getAcuApi(), writeSession, writeSession.greetingSwitch ? (method, result) => {
+                    if (method === 'importTableAsJson' && (result === true || result?.success === true)) greetingSaved = true;
+                } : undefined);
                 if (api && activeLayout) {
                     // 插件自己的事务管线负责 checkpoint/落盘；这里只做运行时就绪等待与差异写入。
                     // 不再手工锚定：initGameSession/插件提交管线自动建立并维护 checkpoint。
@@ -2854,7 +3004,7 @@ function installExtensionRuntime(window) {
                     const fullPrev = nativeStatStorage.merge({ stat_data: prev }).stat_data;
                     let effectiveTarget = (() => {
                         if (!target || typeof target !== 'object') return prev || {};
-                        if (storageEnabled) return JSON.parse(JSON.stringify(target));
+                        if (storageEnabled || writeSession.greetingSwitch) return JSON.parse(JSON.stringify(target));
                         const out = JSON.parse(JSON.stringify(prev || {}));
                         // 切卡隔离：前端可能缓存上一张卡的 stat_data（target 混入当前布局外的组）。
                         // 只接受当前布局内的顶层组，布局外的组一律丢弃，避免串卡数据写进当前聊天。
@@ -2897,7 +3047,7 @@ function installExtensionRuntime(window) {
                         effectiveTarget = nativeStatStorage.combine(nativeStatStorage.split(effectiveTarget).database,
                             nativeStatStorage.split(target).native);
                     }
-                    if (!storageEnabled || !writeSession.rawAuthorWrite) effectiveTarget = await validateCardStat(effectiveTarget, writeSession.schemaProof);
+                    if (!writeSession.rawAuthorWrite || (!storageEnabled && !writeSession.greetingSwitch)) effectiveTarget = await validateCardStat(effectiveTarget, writeSession.schemaProof);
                     assertRuntimeSession(writeSession);
                     const fullEffectiveTarget = effectiveTarget;
                     if (storageEnabled) effectiveTarget = nativeStatStorage.split(fullEffectiveTarget).database;
@@ -2918,7 +3068,7 @@ function installExtensionRuntime(window) {
                     // 通用实现：用卡自己的模板初始行做基准，任何转换卡都适用；只拦“回退到模板默认”的写回。
                     try {
                         const tplGuard = cachedTemplateForCurrentCard();
-                        if (tplGuard && effectiveTarget && typeof effectiveTarget === 'object') {
+                        if (!isInitializationWrite && tplGuard && effectiveTarget && typeof effectiveTarget === 'object') {
                             for (const L of (Array.isArray(activeLayout) ? activeLayout : [])) {
                                 if (L.kind !== 'singleton') continue;
                                 const tplSheet = Object.values(tplGuard).find(function (s) { return s && s.name === L.table; });
@@ -2958,7 +3108,7 @@ function installExtensionRuntime(window) {
                     let n = 0;
                     let diffWriteResult = null;
                     let bulkInit = false;
-                    let replySnapshot = !!writeSession.messageUpdate;
+                    let replySnapshot = !!(writeSession.messageUpdate || writeSession.greetingSwitch);
                     try {
                         // 诊断（保留）：布局组、target/prev 含组、首个非空写入、checkpoint 是否含注入
                         try {
@@ -3019,6 +3169,10 @@ function installExtensionRuntime(window) {
                             sharedStateWindow.__mvu2shujukuSuppressTableMvuEnded = (Number(sharedStateWindow.__mvu2shujukuSuppressTableMvuEnded) || 0) + 1;
                             tableBroadcastSuppressed = true;
                             nativeWrite = nativeStatStorage.stage(fullEffectiveTarget, writeSession);
+                            if (writeSession.greetingSwitch) {
+                                committingGreeting = writeSession.greetingSwitch;
+                                undoGreetingSwitch = stageGreetingSwitch(committingGreeting, prev);
+                            }
                             const needsReplySnapshot = replySnapshot || !!(writeSession.writeTarget && !writeSession.writeTarget.canUseCrud());
                             const currentReplyBatch = !needsReplySnapshot && writeSession.writeTarget &&
                                 (writeSession.writeTarget.index > 0 || !isInitializationWrite);
@@ -3146,9 +3300,10 @@ function installExtensionRuntime(window) {
                         // 整表快速路径内的 importTableAsJson/initGameSession 已由插件以
                         // strictSave 提交；此处再保存一次会与卡内重载争用宿主保存锁。
                         // 仅逐格 CRUD 路径需要这层等待。
-                        if (nativeWrite?.changed && bulkInit !== true && !saveFn2) throw new Error('酒馆消息保存接口不可用');
-                        if (saveFn2 && (nativeWrite?.changed || n > 0) && bulkInit !== true) {
+                        if ((nativeWrite?.changed || undoGreetingSwitch) && bulkInit !== true && !saveFn2) throw new Error('酒馆消息保存接口不可用');
+                        if (!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoGreetingSwitch || n > 0) && bulkInit !== true) {
                             await Promise.resolve(saveFn2());
+                            if (undoGreetingSwitch) greetingSaved = true;
                             assertRuntimeSession(writeSession);
                             dbg('[保存] 写库后已等待酒馆保存完成。');
                         }
@@ -3176,13 +3331,18 @@ function installExtensionRuntime(window) {
                     }
                     // 写入已落定（含“差异无操作”）：调用方（如开场分支注入）可在此时提交指纹
                     settledOk = !writeUnsettled;
+                    if (settledOk && writeSession.greetingSwitch) writeSession.greetingSwitch.completed = true;
                 } else {
                     dbgWarn(' Mvu 合并写库被跳过：api=' + !!api + ' activeLayout=' + (activeLayout ? '有' : '空'));
                 }
             } catch (e) {
                 dbgWarn(' Mvu 合并写入异常:', e);
             } finally {
-                if (!settledOk) nativeWrite?.rollback();
+                if (writeSession.greetingSwitch && committingGreeting === writeSession.greetingSwitch) committingGreeting = null;
+                if (!settledOk && !greetingSaved) {
+                    nativeWrite?.rollback();
+                    undoGreetingSwitch?.();
+                }
                 if (statWriteOverlayGen === gen) {
                     pendingStatWrite = null;
                     if (!retryScheduled) pendingStatWriteIsInitialization = false;
@@ -5894,7 +6054,6 @@ function installExtensionRuntime(window) {
     }
 
     const stateTransfer = window.MVU2SHUJUKU_CORE.getStateTransferFactory()();
-    const chatTransferTools = window.MVU2SHUJUKU_CORE.getChatTransferFactory()();
     const chatTransferHost = window.MVU2SHUJUKU_CORE.getChatTransferHostFactory()({
         window: hostWindow, readContext: getContextSafe, readCharacter: currentCharacter, stateTransfer,
         tools: chatTransferTools, runner: window.MVU2SHUJUKU_CORE.getChatTransferRunnerFactory()(chatTransferTools),

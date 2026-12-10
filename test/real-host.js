@@ -45,10 +45,18 @@ function install() {
     const obsoleteDirectory = path.join(extensions, 'prompt-template');
     const archivedDirectory = path.join(work, 'unused-prompt-template');
     if (fs.existsSync(obsoleteDirectory) && !fs.existsSync(archivedDirectory)) fs.renameSync(obsoleteDirectory, archivedDirectory);
-    for (const [repo, name] of [['JS-Slash-Runner', 'tavern-helper'], ['ST-Prompt-Template', 'ST-Prompt-Template']]) {
-        const dest = path.join(extensions, name);
+    // The helper's HTML renderer loads its bundled assets from /third-party/JS-Slash-Runner/.
+    const helperAlias = path.join(extensions, 'tavern-helper');
+    const helperDirectory = path.join(extensions, 'JS-Slash-Runner');
+    if (installed['tavern-helper'] && fs.existsSync(helperAlias) && !fs.existsSync(helperDirectory)) {
+        fs.renameSync(helperAlias, helperDirectory);
+        installed['JS-Slash-Runner'] = installed['tavern-helper'];
+        delete installed['tavern-helper'];
+    }
+    for (const repo of ['JS-Slash-Runner', 'ST-Prompt-Template']) {
+        const dest = path.join(extensions, repo);
         const revision = cp.execFileSync('git', ['-C', path.join(refs, repo), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() + '|assets-v2';
-        if (installed[name] === revision && fs.existsSync(path.join(dest, 'manifest.json'))) continue;
+        if (installed[repo] === revision && fs.existsSync(path.join(dest, 'manifest.json'))) continue;
         fs.mkdirSync(dest, { recursive: true });
         for (const item of ['dist', 'i18n', 'locales', 'lib', 'libs', 'include', 'settings.html']) {
             const source = path.join(refs, repo, item);
@@ -57,7 +65,7 @@ function install() {
         const manifest = JSON.parse(fs.readFileSync(path.join(refs, repo, 'manifest.json')));
         manifest.auto_update = false;
         fs.writeFileSync(path.join(dest, 'manifest.json'), JSON.stringify(manifest));
-        installed[name] = revision;
+        installed[repo] = revision;
     }
     const sp = path.join(extensions, 'sp-database');
     fs.mkdirSync(sp, { recursive: true });
@@ -1028,6 +1036,7 @@ async function main() {
             else if (only === 'rollback') await require('./rollback-host')({ page, runtimeTest, vwdCard, setStorageMode, assertStorageMode, openState, waitCommittedGold, replaceMvuDataWhenIdle, record, work, runId });
             else if (only === 'message-update') await require(root + '/test/message-update-host')({ page, runtimeTest, setStorageMode, assertStorageMode, openState, waitCommittedGold, record });
             else if (only === 'reply-status') await require(root + '/test/reply-status-host')({ page, runtimeTest, setStorageMode, assertStorageMode, openState, record });
+            else if (only === 'content-revisions') await require('./content-revisions-host')({ page, setStorageMode, assertStorageMode, openState, waitCommittedGold, record });
             else if (only === 'compat-probe') await require('./compatibility-probe')({ page, runtimeTest, setStorageMode, assertStorageMode, openState, captureFill, waitCommittedGold, record, work, runId });
             else if (only === 'vwd-prompt') await require('./vwd-prompt-host')({ page, runtimeTest, setStorageMode, assertStorageMode, openState, captureFill, waitCommittedGold, record, work, runId });
             else if (only === 'nullable-record') await require('./nullable-record-host')({ page, runtimeTest, setStorageMode, assertStorageMode, openState, waitCommittedGold, record });

@@ -4569,8 +4569,8 @@ test('桥的读写都处理 scalarValueCol（修仙秘闻读回 {键:标量}、�
     assert.ok(index.includes('await scheduleWindowStatOverlay(nextStat, null, false, false, writeChatKey, writeSession)'), 'Mvu.replaceMvuData 必须等待来源会话的合并写入真正落定');
     assert.ok(index.includes('function recoverOpeningContinuity(reason)'), '扩展应具备开场 checkpoint 载体丢失恢复');
     assert.ok(index.includes('async function applyPendingMessageUpdateBlocks()'), '扩展作为唯一 runtime owner 时必须接管后续消息 UpdateVariable/JSONPatch');
-    assert.ok(index.includes("const updateSource = messageUpdateBlocks(text);"), '首楼初始化应同时读取同一分支的更新块');
-    assert.ok(index.includes('finalWrap = await runMvuUpdateCycle(text, finalWrap);'), '首楼应按 MVU 顺序在 initvar 后执行 UpdateVariable/JSONPatch');
+    assert.ok(index.includes('const commandText = chatTransferTools.commandText(first, text);') && index.includes('const updateSource = messageUpdateBlocks(commandText);'), '首楼初始化应读取所选分支原稿的更新块');
+    assert.ok(index.includes('finalWrap = await runMvuUpdateCycle(commandText, finalWrap);'), '首楼应按 MVU 顺序在 initvar 后执行同一稿本的 UpdateVariable/JSONPatch');
     assert.ok(index.includes('preparedTemplate: preparedOpening.template'), '新聊天应把首楼最终快照并入首次 initGameSession');
     assert.ok(index.includes("}, false, true, chatKey, session);"), '首楼 initvar + JSONPatch 最终快照应携带原会话执行开局整表初始化');
     assert.ok(index.includes("(m ? JSON.stringify(parsed) : 'no-initvar')"), '仅含 JSONPatch 的开场指纹不得依赖执行后会变化的数据库快照');
@@ -4582,7 +4582,7 @@ test('桥的读写都处理 scalarValueCol（修仙秘闻读回 {键:标量}、�
     assert.ok(index.includes("if (readPersistedTableData()) return;"), '仍有可回放数据时不得误重建');
     assert.ok(index.includes('const stableDeadline = Date.now() + 1200;'), '开局整表提交后应经过稳定期校验，不得只验证瞬时运行时');
     assert.ok(index.includes('persistedReadCache = null;'), '开局落定校验应强制重建当前 V2 持久化快照');
-    assert.ok(index.includes('(nativeWrite?.changed || n > 0) && bulkInit !== true'), '数据库整表保存不重复调用；原消息隐藏数据变化仍需保存');
+    assert.ok(index.includes('!writeUnsettled && saveFn2 && (nativeWrite?.changed || undoGreetingSwitch || n > 0) && bulkInit !== true'), '宿主整表提交后不重复保存；单独修改消息隐藏数据或开场归属须等待保存成功');
 });
 
 test("旧布局：规则裸 object/array 类型生成 JSON 列，更新对象不会读回为字符串", () => {
